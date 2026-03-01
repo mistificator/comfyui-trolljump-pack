@@ -4,6 +4,8 @@ import comfy.utils
 import comfy.lora
 import comfy.lora_convert
 
+from enum import Enum
+
 import torch
 import os
 
@@ -77,7 +79,10 @@ class LoRA_Block_Switch:
         if not k.startswith(prefix):
             return False
         
-        full_prefix, layer_dict_name = LoRA_Block_Switch.fullprefix_layerdictname(k, prefix, offset)
+        try: 
+            full_prefix, layer_dict_name = LoRA_Block_Switch.fullprefix_layerdictname(k, prefix, offset)
+        except Exception as e:
+            return True
 
         if not layer_dict_name in layers:
             layers[layer_dict_name] = (full_prefix, 1,)
@@ -90,9 +95,9 @@ class LoRA_Block_Switch:
         if (debugOutput):
             print(f"{k_num} {prefix} {k}")
 
-        if ratios is None:
+        if (ratios is None) or (k_num >= len(ratios)):
             return True
-        
+                
         ratio = float(ratios[k_num])
     
         LoRA_Block_Switch.apply_patches(key, weights, model, ratio, strength_model)
@@ -130,9 +135,7 @@ class LoRA_Block_Switch:
         key_map = LoRA_Block_Switch.prepare_keymap(model, clip)
 
         layers = {}
-        for tuples in key_map.items():
-            key = tuples[1]
-
+        for _, key in key_map.items():
             try: 
                 LoRA_Block_Switch.iterate_types(key, layers, debugOutput=debugOutput)
 
@@ -185,6 +188,9 @@ class LoRA_Block_Switch:
         model_lora, clip_lora = LoRA_Block_Switch.apply_lora(model, clip, lora, strength_model, strength_clip, block_vector, debug_output)
         return (model_lora, clip_lora,)
 
+class Fill_Presets(Enum):
+    All_1 = "All 1"
+    All_0 = "All 0"
 
 class Model_Block_Info:
     @classmethod
@@ -196,6 +202,7 @@ class Model_Block_Info:
                 "clip": ("CLIP",),
             },
             "optional": {
+                "preset": ([preset.value for preset in Fill_Presets], {"default": Fill_Presets.All_1.value}),
                 "debug_output": ("BOOLEAN", {"default": False}),
             }
         }
@@ -206,7 +213,7 @@ class Model_Block_Info:
 
     CATEGORY = "advanced/loaders/Trolljump"
 
-    def get_info(self, model, clip, debug_output):
+    def get_info(self, model, clip, preset, debug_output):
 
         _, layers = LoRA_Block_Switch.keymap_layers(model, clip, debug_output)
 
@@ -218,6 +225,10 @@ class Model_Block_Info:
             else:
                 prefixes[prefix] = 0
 
+        fill_value = "0"
+        if preset == Fill_Presets.All_1.value:
+            fill_value = "1"
+
         text = ""
         prev_prefix = None
         layer_number = 0
@@ -227,9 +238,13 @@ class Model_Block_Info:
             elements_count = layer_data[1]
 
             if (not prev_prefix is None) and prev_prefix != prefix:
-                text += ("1," * prefix_count) + "\n"
+                if not debug_output:
+                    text += f"# {prev_prefix}\n"
+                text += (f"{fill_value}," * prefix_count) + "\n\n"
                 prefix_count = 0
-            text += f"# {layer_number}: {layer_dict_name} [{elements_count}]\n"
+    
+            if debug_output:
+                text += f"# {layer_number}: {layer_dict_name} [{elements_count}]\n"
 
             layer_number += 1
 
@@ -237,7 +252,9 @@ class Model_Block_Info:
             prefix_count += 1
 
         if prefix_count > 0:
-            text += ("1," * prefix_count) + "\n"
+            if not debug_output:
+                text += f"# {prev_prefix}\n"
+            text += (f"{fill_value}," * prefix_count) + "\n\n"
 
         if debug_output:
             print(f"layers count: {len(layers)}")
