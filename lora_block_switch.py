@@ -195,7 +195,6 @@ class Fill_Presets(Enum):
 class Model_Block_Info:
     @classmethod
     def INPUT_TYPES(s):
-        lora_names = folder_paths.get_filename_list("loras")
         return {
             "required": {
                 "model": ("MODEL",),
@@ -262,3 +261,37 @@ class Model_Block_Info:
 
         return (text,)
 
+class Model_Keymap_Info:
+    @classmethod
+    def INPUT_TYPES(s):
+        return {
+            "required": {
+                "model": ("MODEL",),
+                "clip": ("CLIP",),
+            },
+            "optional": {
+                "filter": ("STRING", {"default": ""}),
+                "debug_output": ("BOOLEAN", {"default": False}),
+            }
+        }
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("info",)
+    FUNCTION = "get_info"
+
+    CATEGORY = "advanced/loaders/Trolljump"
+
+    def get_info(self, model, clip, filter, debug_output):
+
+        key_map = LoRA_Block_Switch.prepare_keymap(model, clip)
+
+        text = ""
+        for key_src, key_dst in key_map.items():
+            if len(filter) == 0 or filter in key_src or filter in key_dst:
+                text += f"{key_src} == {key_dst}\n"
+
+        if debug_output:
+            print(f"keymap info:")
+            print(f"{text}")
+
+        return (text,)
