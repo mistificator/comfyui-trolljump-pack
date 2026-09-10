@@ -1,11 +1,15 @@
 from .lora_block_switch import LoRA_Block_Switch, Model_Block_Info, Model_Keymap_Info
-from .zit_equalizer import ZITLoraEqualizer
+from .zit_equalizer     import ZIT_LoRA_Equalizer
+from .zit_lora_mixer    import ZIT_LoRA_Mixer
+from .lora_loader       import LoRA_Loader
 
 NODE_CLASS_MAPPINGS = {
     "LoRA_Block_Switch":    LoRA_Block_Switch,
     "Model_Block_Info":     Model_Block_Info,
     "Model_Keymap_Info":    Model_Keymap_Info,
-    "ZITLoraEqualizer":     ZITLoraEqualizer
+    "ZIT_LoRA_Equalizer":   ZIT_LoRA_Equalizer,
+    "ZIT_LoRA_Mixer":       ZIT_LoRA_Mixer,
+    "LoRA_Loader":          LoRA_Loader,
 }
 
 
@@ -13,7 +17,9 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "LoRA_Block_Switch":    "Trolljump LoRA Block Switch",
     "Model_Block_Info":     "Trolljump Model Block Info",
     "Model_Keymap_Info":    "Trolljump Model Keymap Info",
-    "ZITLoraEqualizer":     "Trolljump ZIT LoRA Equalizer",
+    "ZIT_LoRA_Equalizer":   "Trolljump ZIT LoRA Equalizer",
+    "ZIT_LoRA_Mixer":       "Trolljump ZIT LoRA Mixer",
+    "LoRA_Loader":          "Trolljump LoRA Loader",
 }
 
 WEB_DIRECTORY = "./web"

@@ -12,7 +12,7 @@ function snapToHalf(value, margin = 0.031) {
 app.registerExtension({
     name: "ZIT.LoRAEqualizer",
     async nodeCreated(node) {
-        if (node.comfyClass !== "ZITLoraEqualizer") return;
+        if (node.comfyClass !== "ZIT_LoRA_Equalizer") return;
 
         const presetWidget = node.widgets.find(w => w.name === "preset");
         if (!presetWidget) return;
@@ -65,22 +65,5 @@ app.registerExtension({
                 node.setDirtyCanvas(true, true);
             };
         });
-
-        // Add the same visual snapping to the master strength slider
-        const strengthWidget = node.widgets.find(w => w.name === "strength_model");
-        if (strengthWidget) {
-            const origStrengthCallback = strengthWidget.callback;
-            strengthWidget.callback = function (value) {
-                const snappedValue = snapToHalf(value);
-                
-                if (snappedValue !== value) {
-                    value = snappedValue;
-                    this.value = snappedValue;
-                }
-
-                if (origStrengthCallback) origStrengthCallback.apply(this, [value]);
-                node.setDirtyCanvas(true, true);
-            };
-        }
     }
 });
