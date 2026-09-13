@@ -3,6 +3,8 @@ from .krea2_equalizer   import Krea2_LoRA_Equalizer
 from .zit_equalizer     import ZIT_LoRA_Equalizer
 from .zit_lora_mixer    import ZIT_LoRA_Mixer
 from .lora_loader       import LoRA_Loader
+from .lora_stack_loader import LoRA_Stack_Loader
+from .save_checkpoint   import Save_Checkpoint
 
 NODE_CLASS_MAPPINGS = {
     "LoRA_Block_Switch":    LoRA_Block_Switch,
@@ -12,6 +14,8 @@ NODE_CLASS_MAPPINGS = {
     "ZIT_LoRA_Equalizer":   ZIT_LoRA_Equalizer,
     "ZIT_LoRA_Mixer":       ZIT_LoRA_Mixer,
     "LoRA_Loader":          LoRA_Loader,
+    "LoRA_Stack_Loader":    LoRA_Stack_Loader,
+    "Save_Checkpoint":      Save_Checkpoint,
 }
 
 
@@ -23,6 +27,8 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "ZIT_LoRA_Equalizer":   "Trolljump ZIT LoRA Equalizer",
     "ZIT_LoRA_Mixer":       "Trolljump ZIT LoRA Mixer",
     "LoRA_Loader":          "Trolljump LoRA Loader",
+    "LoRA_Stack_Loader":    "Trolljump LoRA Stack Loader",
+    "Save_Checkpoint":      "Trolljump Save Checkpoint",
 }
 
 WEB_DIRECTORY = "./web"
