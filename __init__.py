@@ -5,6 +5,7 @@ from .zit_lora_mixer    import ZIT_LoRA_Mixer
 from .lora_loader       import LoRA_Loader
 from .lora_stack_loader import LoRA_Stack_Loader
 from .save_checkpoint   import Save_Checkpoint
+from .cumulative_patch  import Cumulative_Patch
 
 NODE_CLASS_MAPPINGS = {
     "LoRA_Block_Switch":    LoRA_Block_Switch,
@@ -16,6 +17,7 @@ NODE_CLASS_MAPPINGS = {
     "LoRA_Loader":          LoRA_Loader,
     "LoRA_Stack_Loader":    LoRA_Stack_Loader,
     "Save_Checkpoint":      Save_Checkpoint,
+    "Cumulative_Patch":     Cumulative_Patch
 }
 
 
@@ -29,6 +31,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "LoRA_Loader":          "Trolljump LoRA Loader",
     "LoRA_Stack_Loader":    "Trolljump LoRA Stack Loader",
     "Save_Checkpoint":      "Trolljump Save Checkpoint",
+    "Cumulative_Patch":     "Trolljump Cumulative Patch",
 }
 
 WEB_DIRECTORY = "./web"
