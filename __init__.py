@@ -6,6 +6,8 @@ from .lora_loader       import LoRA_Loader
 from .lora_stack_loader import LoRA_Stack_Loader
 from .save_checkpoint   import Save_Checkpoint
 from .cumulative_patch  import Cumulative_Patch
+from .make_contiguous   import Make_Contiguous
+from .save_lora         import Save_LoRA
 
 NODE_CLASS_MAPPINGS = {
     "LoRA_Block_Switch":    LoRA_Block_Switch,
@@ -17,7 +19,9 @@ NODE_CLASS_MAPPINGS = {
     "LoRA_Loader":          LoRA_Loader,
     "LoRA_Stack_Loader":    LoRA_Stack_Loader,
     "Save_Checkpoint":      Save_Checkpoint,
-    "Cumulative_Patch":     Cumulative_Patch
+    "Cumulative_Patch":     Cumulative_Patch,
+    "Make_Contiguous":      Make_Contiguous,
+    "Save_LoRA":            Save_LoRA,
 }
 
 
@@ -32,6 +36,8 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "LoRA_Stack_Loader":    "Trolljump LoRA Stack Loader",
     "Save_Checkpoint":      "Trolljump Save Checkpoint",
     "Cumulative_Patch":     "Trolljump Cumulative Patch",
+    "Make_Contiguous":      "Trolljump Make Contiguous",
+    "Save_LoRA":            "Trolljump Save LoRA",
 }
 
 WEB_DIRECTORY = "./web"
