@@ -1100,11 +1100,11 @@ class LoRA_Static_Scanner:
             "required": {
                 "metric": (
                     list(_METRIC_MAP.keys()),
-                    {"default": "RMS (Normalized)"},
+                    {"default": "Spectral (Max Direction)"},
                 ),
                 "scale_mode": (
                     ["Logarithmic", "Linear", "Percentile (98%)"],
-                    {"default": "Logarithmic"},
+                    {"default": "Percentile (98%)"},
                 ),
                 "cell_size": (
                     "INT",

@@ -85,7 +85,7 @@ function normalizeActiveValues(values, scaleMode) {
         };
     }
 
-    // Default: Logarithmic
+    // Default fallback: Logarithmic
     const eps = 1e-12;
     const logs = values.map(v => Math.log10(Math.max(v, eps)));
     let lMin = Infinity;
@@ -146,6 +146,7 @@ function createHeatmapWidget(node) {
         "flex-direction: column",
         "width: 100%",
         "height: 100%",
+        "min-height: 0",
         "box-sizing: border-box",
         "background: #181a20",
         "color: #e2e8f0",
@@ -206,12 +207,13 @@ function createHeatmapWidget(node) {
     const scaleSelect = document.createElement("select");
     scaleSelect.title = "Normalization Scale";
     scaleSelect.style.cssText = ctrlStyle;
-    for (const mode of ["Logarithmic", "Linear", "Percentile (98%)"]) {
+    for (const mode of ["Percentile (98%)", "Logarithmic", "Linear"]) {
         const opt = document.createElement("option");
         opt.value = mode;
         opt.textContent = mode;
         scaleSelect.appendChild(opt);
     }
+    scaleSelect.value = "Percentile (98%)";
 
     const searchInput = document.createElement("input");
     searchInput.type = "text";
@@ -255,7 +257,7 @@ function createHeatmapWidget(node) {
         "overflow: auto",
         "position: relative",
         "background: #181a20",
-        "min-height: 120px",
+        "min-height: 80px",
     ].join(";");
 
     // Allow scrolling inside large heatmaps without zooming ComfyUI canvas
@@ -334,10 +336,12 @@ function createHeatmapWidget(node) {
 
     const state = {
         rawData: null,
-        metricKey: "value",
+        metricKey: "spectral",
         metricLabels: {},
         metricUnits: {},
-        scaleMode: "Logarithmic",
+        scaleMode: "Percentile (98%)",
+        userChangedMetric: false,
+        userChangedScale: false,
         hideEmpty: false,
         filterText: "",
         cellSize: 22,
@@ -345,6 +349,9 @@ function createHeatmapWidget(node) {
         layout: null,  // geometry for hit-testing
         view: null,    // normalized visible rows/cells
         copyTimer: null,
+        lastViewportW: 0,
+        lastViewportH: 0,
+        rafResize: null,
     };
 
     function getMetricUnit(key) {
@@ -393,9 +400,9 @@ function createHeatmapWidget(node) {
             }
             if (sample) {
                 for (const k of [
+                    "spectral",
                     "rms",
                     "frobenius",
-                    "spectral",
                     "rel_mean",
                     "rel_max",
                     "early_rel",
@@ -427,12 +434,19 @@ function createHeatmapWidget(node) {
             metricSelect.appendChild(opt);
         }
 
-        if (data?.metric_key && seen.has(data.metric_key)) {
+        // Preserve user's explicit selection if still available; otherwise default to spectral
+        if (state.userChangedMetric && seen.has(state.metricKey)) {
+            metricSelect.value = state.metricKey;
+        } else if (seen.has("spectral")) {
+            state.metricKey = "spectral";
+            metricSelect.value = "spectral";
+        } else if (data?.metric_key && seen.has(data.metric_key)) {
             state.metricKey = data.metric_key;
+            metricSelect.value = data.metric_key;
         } else {
             state.metricKey = available[0];
+            metricSelect.value = state.metricKey;
         }
-        metricSelect.value = state.metricKey;
     }
 
     function rebuildViewModel() {
@@ -556,7 +570,7 @@ function createHeatmapWidget(node) {
 
         if (!view || !view.rows.length || !view.cols.length) {
             const w = Math.max(360, viewport.clientWidth || 420);
-            const h = Math.max(140, viewport.clientHeight || 160);
+            const h = Math.max(120, viewport.clientHeight || 160);
             canvas.width = Math.round(w * dpr);
             canvas.height = Math.round(h * dpr);
             canvas.style.width = `${w}px`;
@@ -759,6 +773,22 @@ function createHeatmapWidget(node) {
             rowYs,
             numRows: view.rows.length,
             numCols: view.cols.length,
+            totalW,
+            totalH,
+        };
+    }
+
+    // Converts screen pointer coordinates into unscaled canvas CSS coordinates
+    // so hit-testing stays exact at any ComfyUI LiteGraph canvas zoom level.
+    function getCanvasCoords(e) {
+        const rect = canvas.getBoundingClientRect();
+        const logicalW = canvas.offsetWidth || state.layout?.totalW || rect.width || 1;
+        const logicalH = canvas.offsetHeight || state.layout?.totalH || rect.height || 1;
+        const scaleX = rect.width > 0 ? logicalW / rect.width : 1;
+        const scaleY = rect.height > 0 ? logicalH / rect.height : 1;
+        return {
+            x: (e.clientX - rect.left) * scaleX,
+            y: (e.clientY - rect.top) * scaleY,
         };
     }
 
@@ -830,13 +860,15 @@ function createHeatmapWidget(node) {
                 );
             }
 
-            // Stack analyzer extra details (future-proof for step 4)
+            // Stack analyzer extra details
             if (Array.isArray(raw.loras) && raw.loras.length) {
                 if (raw.top_pair) {
                     lines.push(`<div style="color:#fda4af;">Top pair: ${raw.top_pair}</div>`);
                 }
                 if (typeof raw.cancellation_pct === "number" && raw.overlap_count >= 2) {
-                    lines.push(`<div style="color:#cbd5e1;">SumRMS=${fmtNum(raw.sum_rms, 4)} | NetRMS=${fmtNum(raw.net_rms, 4)} | Cancel=${fmtNum(raw.cancellation_pct, 3)}%</div>`);
+                    lines.push(
+                        `<div style="color:#cbd5e1;">SumRMS=${fmtNum(raw.sum_rms, 4)} | NetRMS=${fmtNum(raw.net_rms, 4)} | Cancel=${fmtNum(raw.cancellation_pct, 3)}%</div>`
+                    );
                 }
                 lines.push(`<div style="color:#a7f3d0;">LoRAs (${raw.loras.length}): ${raw.loras.join(", ")}</div>`);
             }
@@ -860,14 +892,22 @@ function createHeatmapWidget(node) {
         tooltip.innerHTML = lines.join("");
         tooltip.style.display = "block";
 
-        // Position tooltip relative to root container and clamp inside bounds
+        // Position tooltip in unscaled root coordinates (zoom-safe)
         const rootRect = root.getBoundingClientRect();
+        const rootW = root.offsetWidth || rootRect.width || 1;
+        const rootH = root.offsetHeight || rootRect.height || 1;
+        const scaleX = rootRect.width > 0 ? rootW / rootRect.width : 1;
+        const scaleY = rootRect.height > 0 ? rootH / rootRect.height : 1;
+
+        const localX = (clientX - rootRect.left) * scaleX;
+        const localY = (clientY - rootRect.top) * scaleY;
+
         const tipW = tooltip.offsetWidth || 220;
         const tipH = tooltip.offsetHeight || 90;
-        let x = clientX - rootRect.left + 14;
-        let y = clientY - rootRect.top + 14;
-        if (x + tipW > rootRect.width - 6) x = Math.max(6, clientX - rootRect.left - tipW - 14);
-        if (y + tipH > rootRect.height - 6) y = Math.max(6, clientY - rootRect.top - tipH - 14);
+        let x = localX + 14;
+        let y = localY + 14;
+        if (x + tipW > rootW - 6) x = Math.max(6, localX - tipW - 14);
+        if (y + tipH > rootH - 6) y = Math.max(6, localY - tipH - 14);
 
         tooltip.style.left = `${x}px`;
         tooltip.style.top = `${y}px`;
@@ -887,10 +927,9 @@ function createHeatmapWidget(node) {
         subtitleEl.textContent = data?.subtitle || "";
 
         detectMetricOptions(data);
-        if (data?.scale_mode && ["Logarithmic", "Linear", "Percentile (98%)"].includes(data.scale_mode)) {
-            state.scaleMode = data.scale_mode;
-            scaleSelect.value = data.scale_mode;
-        }
+
+        // Keep Percentile (98%) as default scale unless the user explicitly changed it
+        scaleSelect.value = state.scaleMode;
 
         const st = data?.stats || {};
         if (typeof st.active_cells === "number") {
@@ -904,11 +943,13 @@ function createHeatmapWidget(node) {
     // --- Event Listeners ---
     metricSelect.addEventListener("change", () => {
         state.metricKey = metricSelect.value;
+        state.userChangedMetric = true;
         refreshAll();
     });
 
     scaleSelect.addEventListener("change", () => {
         state.scaleMode = scaleSelect.value;
+        state.userChangedScale = true;
         refreshAll();
     });
 
@@ -939,10 +980,8 @@ function createHeatmapWidget(node) {
 
     canvas.addEventListener("mousemove", (e) => {
         if (!state.layout) return;
-        const rect = canvas.getBoundingClientRect();
-        const cx = e.clientX - rect.left;
-        const cy = e.clientY - rect.top;
-        const hit = hitTest(cx, cy);
+        const { x, y } = getCanvasCoords(e);
+        const hit = hitTest(x, y);
 
         const changed =
             (hit === null) !== (state.hovered === null) ||
@@ -965,8 +1004,8 @@ function createHeatmapWidget(node) {
 
     canvas.addEventListener("pointerdown", (e) => {
         if (!state.layout) return;
-        const rect = canvas.getBoundingClientRect();
-        const hit = hitTest(e.clientX - rect.left, e.clientY - rect.top);
+        const { x, y } = getCanvasCoords(e);
+        const hit = hitTest(x, y);
         if (!hit || !state.view) return;
 
         e.stopPropagation();
@@ -984,21 +1023,44 @@ function createHeatmapWidget(node) {
         }, 2000);
     });
 
-    // Redraw empty state or adjust canvas width smoothly when node is resized
-    const resizeObserver = new ResizeObserver(() => {
-        drawHeatmap();
-    });
+    // Redraw cleanly when viewport dimensions change (avoiding scrollbar resize feedback loops)
+    const scheduleRedraw = () => {
+        if (state.rafResize) cancelAnimationFrame(state.rafResize);
+        state.rafResize = requestAnimationFrame(() => {
+            state.rafResize = null;
+            const vw = viewport.clientWidth;
+            const vh = viewport.clientHeight;
+            if (vw !== state.lastViewportW || vh !== state.lastViewportH) {
+                state.lastViewportW = vw;
+                state.lastViewportH = vh;
+                drawHeatmap();
+            }
+        });
+    };
+
+    const resizeObserver = new ResizeObserver(scheduleRedraw);
     resizeObserver.observe(viewport);
 
-    // Mount as a ComfyUI DOM widget
+    // Mount as a flex-stretching ComfyUI DOM widget (no fixed height cap)
     const domWidget = node.addDOMWidget("trolljump_heatmap_canvas", "custom", root, {
         serialize: false,
         hideOnZoom: false,
+        getMinHeight: () => 220,
     });
-    domWidget.computeSize = (width) => [Math.max(460, width || 620), 420];
+    domWidget.computeLayoutSize = () => ({
+        minHeight: 220,
+        minWidth: 380,
+    });
+
+    const origOnResize = node.onResize;
+    node.onResize = function (size) {
+        if (origOnResize) origOnResize.apply(this, arguments);
+        scheduleRedraw();
+    };
 
     const origOnRemoved = node.onRemoved;
     node.onRemoved = function () {
+        if (state.rafResize) cancelAnimationFrame(state.rafResize);
         resizeObserver.disconnect();
         if (origOnRemoved) origOnRemoved.apply(this, arguments);
     };
@@ -1019,7 +1081,7 @@ app.registerExtension({
 
         // Set a comfortable default size for reading architecture heatmaps
         if (!node.size || node.size[0] < 540 || node.size[1] < 460) {
-            node.setSize([660, 520]);
+            node.setSize([660, 560]);
         }
 
         const origOnExecuted = node.onExecuted;

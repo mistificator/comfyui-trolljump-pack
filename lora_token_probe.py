@@ -9,6 +9,7 @@ import collections
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import folder_paths
 import comfy.utils
 import comfy.model_management
@@ -20,7 +21,7 @@ except ImportError:
     HAS_SAFETENSORS = False
 
 
-CACHE_VERSION = "v1"
+CACHE_VERSION = "v3"
 CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cache")
 
 # Curated multi-category concept bank for universal contextual probing
@@ -100,6 +101,7 @@ ROLE_WEIGHTS = {
     "text_encoder_early": 3.0,
     "cross_attn_text": 3.0,
     "dit_text_input": 3.0,
+    "dit_block0": 2.0,
     "text_encoder_deep": 1.2,
     "dit_joint_early": 1.0,
     "diffusion_deep": 0.35,
@@ -156,7 +158,6 @@ def _extract_metadata_summary(meta):
     if dim or alpha:
         info["network_info"] = f"dim={dim}, alpha={alpha}"
 
-    # Collect explicit trigger fields if present
     for key in ("modelspec.trigger_phrase", "trigger_word", "trigger_words", "activation text", "ss_trigger_word"):
         val = meta.get(key)
         if val:
@@ -165,7 +166,6 @@ def _extract_metadata_summary(meta):
                 if p not in info["trigger_phrases"]:
                     info["trigger_phrases"].append(p)
 
-    # Parse Kohya-style ss_tag_frequency
     tag_freq_raw = meta.get("ss_tag_frequency")
     if tag_freq_raw:
         try:
@@ -189,12 +189,10 @@ def _classify_layer_role(key, out_dim, in_dim):
     """Classify a LoRA layer's architectural role from its key name."""
     kl = key.lower()
 
-    # Token embedding tables (rare, e.g. pivotal tuning / TI-like patches)
     if any(x in kl for x in ("token_embedding", "embed_tokens", "word_embeddings", "shared.weight")) or kl.endswith("shared"):
         if max(out_dim, in_dim) >= 8000:
             return "token_embed"
 
-    # Text encoder layers (CLIP / T5 / Qwen / Gemma / Llama)
     is_te = any(
         x in kl for x in (
             "lora_te", "text_encoder", "text_model", "clip_l", "clip_g",
@@ -206,14 +204,12 @@ def _classify_layer_role(key, out_dim, in_dim):
             return "text_encoder_early"
         return "text_encoder_deep"
 
-    # UNet cross-attention K/V projections (receive text embeddings directly)
     if (
         ("attn2" in kl or "cross_attn" in kl or "crossattn" in kl)
         and any(x in kl for x in ("to_k", "to_v", ".k.", ".v.", "k_proj", "v_proj", "wk", "wv", "add_k", "add_v"))
     ):
         return "cross_attn_text"
 
-    # DiT text input / text stream modules (FLUX, ZIT, Krea 2, SD3, Wan, Hunyuan)
     if any(
         x in kl for x in (
             "txt_in", "cap_embedder", "context_embedder", "text_embedding",
@@ -224,8 +220,10 @@ def _classify_layer_role(key, out_dim, in_dim):
     ):
         return "dit_text_input"
 
-    # Early transformer blocks right after text projection (blocks 0..2)
-    if re.search(r"(blocks|double_blocks|joint_blocks|transformer_blocks|single_blocks|layers)[._][012]\b", kl):
+    if re.search(r"(blocks|double_blocks|joint_blocks|transformer_blocks|single_blocks|layers)[._]0\b", kl):
+        return "dit_block0"
+
+    if re.search(r"(blocks|double_blocks|joint_blocks|transformer_blocks|single_blocks|layers)[._][12]\b", kl):
         return "dit_joint_early"
 
     return "diffusion_deep"
@@ -258,7 +256,6 @@ def _normalize_2d_pair(up, down):
     if up.ndim != 2 or down.ndim != 2:
         return None, None
 
-    # Verify inner rank dimension matches; swap if trainer flipped A/B naming
     if up.shape[1] == down.shape[0]:
         return up, down
     if down.shape[1] == up.shape[0]:
@@ -381,7 +378,9 @@ def _extract_layers_from_patcher(patcher, prefix_hint=""):
                 if abs(strength) < 1e-8:
                     continue
 
-                if isinstance(patch_data, tuple) and len(patch_data) >= 2 and isinstance(patch_data[0], str):
+                if hasattr(patch_data, "weights") and isinstance(patch_data.weights, tuple):
+                    patch_weights = patch_data.weights
+                elif isinstance(patch_data, tuple) and len(patch_data) >= 2 and isinstance(patch_data[0], str):
                     patch_weights = patch_data[1]
                 else:
                     patch_weights = patch_data
@@ -426,10 +425,8 @@ def _extract_layers_from_patcher(patcher, prefix_hint=""):
                 skipped += 1
 
     layers = []
-    # Concatenate stacked low-rank patches along rank dim for exact additive evaluation
     for key, items in grouped_lowrank.items():
         try:
-            # Group by matching (out_dim, in_dim) to stay safe with sliced QKV offsets
             by_shape = collections.defaultdict(list)
             for up_2d, down_2d, sc in items:
                 by_shape[(up_2d.shape[0], down_2d.shape[1])].append((up_2d, down_2d, sc))
@@ -495,7 +492,6 @@ def _discover_clip_components(clip):
     if clip is None:
         return tokenizers, embeddings
 
-    # 1. Inspect clip.tokenizer recursively (depth-limited)
     visited = set()
 
     def _walk_tok(obj, name_prefix, depth=0):
@@ -528,7 +524,6 @@ def _discover_clip_components(clip):
 
     _walk_tok(getattr(clip, "tokenizer", None), "")
 
-    # 2. Inspect clip.cond_stage_model for large vocabulary nn.Embedding tables
     csm = getattr(clip, "cond_stage_model", None)
     if csm is not None and isinstance(csm, nn.Module):
         for mod_name, mod in csm.named_modules():
@@ -565,7 +560,6 @@ def _match_tokenizer_to_embedding(emb_info, tokenizers):
         else:
             continue
 
-        # Bonus for matching encoder sub-name (clip_l, clip_g, t5xxl, qwen, gemma)
         short_t = tname.split(".")[-1].lower()
         if short_t and short_t in emb_name:
             score += 5
@@ -601,7 +595,6 @@ def _is_clean_word(text):
         return False
     if any(ord(c) < 32 for c in s):
         return False
-    # Require at least 2 alphabetic characters
     alpha_cnt = sum(1 for c in s if c.isalpha())
     if alpha_cnt < 2:
         return False
@@ -616,7 +609,6 @@ def _extract_clean_vocab_words(tokenizers, max_words=1500, exclude_set=None):
     if not tokenizers:
         return []
 
-    # Pick the largest vocabulary tokenizer (e.g., Qwen/Gemma/T5/CLIP)
     best_tinfo = max(tokenizers.values(), key=lambda x: x["vocab_size"])
     hf_tok = best_tinfo["hf_tok"]
     if not hasattr(hf_tok, "get_vocab"):
@@ -631,12 +623,10 @@ def _extract_clean_vocab_words(tokenizers, max_words=1500, exclude_set=None):
     candidates = []
     seen = set()
 
-    # Sort by token ID: lower IDs in BPE/SentencePiece are higher-frequency whole words
     sorted_items = sorted(vocab.items(), key=lambda kv: kv[1])
     for raw_tok, _tid in sorted_items:
         if not isinstance(raw_tok, str):
             continue
-        # Prefer whole-word boundary markers (CLIP </w>, GPT/Qwen Ġ, SentencePiece ▁)
         is_whole = raw_tok.endswith("</w>") or raw_tok.startswith("Ġ") or raw_tok.startswith("▁")
         clean = raw_tok.replace("</w>", "").replace("Ġ", "").replace("▁", "").strip()
         if not is_whole and len(clean) < 5:
@@ -681,9 +671,22 @@ def _extract_token_id_list(tokens_dict, target_seq_len):
     return fallback
 
 
-def _extract_concept_vector(cond, tokens, prefix_ids, fallback_start=0):
-    """Extract a single 1D vector [d_cond] representing the concept span in cond."""
-    # cond shape: [1, seq_len, d_cond] or [seq_len, d_cond]
+def _strip_trailing_pads(ids):
+    """Trim repeated trailing pad/EOS tokens (e.g., CLIP 77-token padding)."""
+    n = len(ids)
+    if n <= 2:
+        return ids
+    last_id = ids[-1]
+    end = n
+    while end > 1 and ids[end - 1] == last_id:
+        end -= 1
+    if n - end >= 2:
+        return ids[:end]
+    return ids
+
+
+def _extract_concept_vector(cond, tokens, ref_ids):
+    """Isolate concept tokens by stripping both common prefix and common suffix (handles left-trimmed chat templates & CLIP pad)."""
     if cond.ndim == 3:
         seq = cond[0]
     elif cond.ndim == 2:
@@ -694,37 +697,43 @@ def _extract_concept_vector(cond, tokens, prefix_ids, fallback_start=0):
     seq_len = seq.shape[0]
     ids = _extract_token_id_list(tokens, seq_len)
 
-    start_idx = fallback_start
+    start_idx = 0
     end_idx = seq_len
 
-    if ids is not None and len(ids) == seq_len:
-        # Find trailing repeated pad/eos run
-        last_id = ids[-1]
-        active_end = seq_len
-        while active_end > 1 and ids[active_end - 1] == last_id:
-            active_end -= 1
-        # Keep the single EOS/last token only if no earlier tokens exist
-        if active_end < seq_len and active_end > 1:
-            end_idx = active_end
-        else:
-            end_idx = seq_len
+    if ids is not None and len(ids) >= seq_len:
+        # ComfyUI LLM encoders (Qwen/Lumina2) may drop leading system-prompt tokens from cond
+        left_trim = len(ids) - seq_len
+        ids_clean = _strip_trailing_pads(ids)
+        active_end = len(ids_clean)
 
-        # Find first index where concept tokens diverge from the template prefix
-        if prefix_ids is not None:
-            div_idx = 0
-            limit = min(len(ids), len(prefix_ids), end_idx)
-            while div_idx < limit and ids[div_idx] == prefix_ids[div_idx]:
-                div_idx += 1
-            if div_idx < end_idx:
-                start_idx = div_idx
-            elif end_idx > 1:
-                start_idx = max(0, end_idx - 2)
+        if ref_ids is not None:
+            ref_clean = _strip_trailing_pads(ref_ids)
+            s = 0
+            lim_p = min(active_end, len(ref_clean))
+            while s < lim_p and ids_clean[s] == ref_clean[s]:
+                s += 1
+
+            e = active_end
+            ref_e = len(ref_clean)
+            while e > s and ref_e > s and ids_clean[e - 1] == ref_clean[ref_e - 1]:
+                e -= 1
+                ref_e -= 1
+
+            if e <= s:
+                s = max(0, min(s, active_end - 1))
+                e = min(active_end, s + 1)
+
+            adj_s = s - left_trim
+            adj_e = e - left_trim
+            if 0 <= adj_s < adj_e <= seq_len:
+                start_idx, end_idx = adj_s, adj_e
+            elif left_trim == 0:
+                start_idx = max(0, min(s, seq_len - 1))
+                end_idx = max(start_idx + 1, min(e, seq_len))
         else:
-            start_idx = 1 if end_idx > 2 else 0
-    else:
-        # Fallback for concatenated multi-encoder sequences (e.g. SD3)
-        start_idx = min(fallback_start, max(0, seq_len - 1))
-        end_idx = seq_len
+            adj_s = max(0, (1 if active_end > 2 else 0) - left_trim)
+            adj_e = min(seq_len, max(adj_s + 1, active_end - left_trim))
+            start_idx, end_idx = adj_s, adj_e
 
     start_idx = max(0, min(start_idx, seq_len - 1))
     end_idx = max(start_idx + 1, min(end_idx, seq_len))
@@ -754,9 +763,14 @@ def _build_or_load_probe_bank(clip, tokenizers, probe_mode, use_disk_cache):
     """Return cached or freshly encoded probe bank (concepts, categories, cond_mat, pooled_mat)."""
     template_prefix = "a photo of "
     prefix_cond, prefix_pooled, prefix_tokens = _encode_clip_single(clip, template_prefix)
+    empty_cond, _, empty_tokens = _encode_clip_single(clip, "")
     cond_dim = prefix_cond.shape[-1]
     pooled_dim = prefix_pooled.shape[-1] if isinstance(prefix_pooled, torch.Tensor) else 0
-    prefix_ids = _extract_token_id_list(prefix_tokens, prefix_cond.shape[1] if prefix_cond.ndim == 3 else prefix_cond.shape[0])
+
+    prefix_seq_len = prefix_cond.shape[1] if prefix_cond.ndim == 3 else prefix_cond.shape[0]
+    empty_seq_len = empty_cond.shape[1] if empty_cond.ndim == 3 else empty_cond.shape[0]
+    prefix_ids = _extract_token_id_list(prefix_tokens, prefix_seq_len)
+    empty_ids = _extract_token_id_list(empty_tokens, empty_seq_len)
 
     fp = _compute_clip_fingerprint(clip, tokenizers, cond_dim, pooled_dim, probe_mode)
     meta_path = os.path.join(CACHE_DIR, f"probe_{fp}.json")
@@ -778,13 +792,13 @@ def _build_or_load_probe_bank(clip, tokenizers, probe_mode, use_disk_cache):
                     "cond_dim": cond_dim,
                     "pooled_dim": pooled_dim,
                     "prefix_ids": prefix_ids,
+                    "empty_ids": empty_ids,
                     "template_prefix": template_prefix,
                     "cache_hit": True,
                 }
         except Exception:
             pass
 
-    # Assemble concept list
     concepts = []
     categories = []
     seen = set()
@@ -807,7 +821,7 @@ def _build_or_load_probe_bank(clip, tokenizers, probe_mode, use_disk_cache):
     cond_vecs = []
     pooled_vecs = []
 
-    print(f"[Trolljump Token Probe] Building probe cache ({total} items) for CLIP cond_dim={cond_dim}...")
+    print(f"[Trolljump Token Probe] Building probe cache {CACHE_VERSION} ({total} items) for CLIP cond_dim={cond_dim}...")
     with torch.no_grad():
         for concept in concepts:
             text = f"{template_prefix}{concept}"
@@ -841,13 +855,14 @@ def _build_or_load_probe_bank(clip, tokenizers, probe_mode, use_disk_cache):
         "cond_dim": cond_dim,
         "pooled_dim": pooled_dim,
         "prefix_ids": prefix_ids,
+        "empty_ids": empty_ids,
         "template_prefix": template_prefix,
         "cache_hit": False,
     }
 
 
 # ---------------------------------------------------------------------------
-# DiT text projector auto-detection (safe for MXFP8 / NVFP4 / offloaded models)
+# DiT text projector auto-detection & safe float32 evaluation
 # ---------------------------------------------------------------------------
 
 def _get_nested_attr(obj, path):
@@ -859,62 +874,161 @@ def _get_nested_attr(obj, path):
     return cur
 
 
-def _run_module_safely(mod, x_cpu):
-    """Run a small text-projector module safely regardless of device/dtype."""
+def _to_fp32_tensor(t, device, scale=None):
+    """Safely detach, dequantize (if quantized/FP8), and cast a weight tensor to fp32."""
+    if t is None:
+        return None
+    w = t.detach()
+    if w.device.type == "meta":
+        raise RuntimeError("Weight tensor is on meta device")
+    if hasattr(w, "dequantize"):
+        try:
+            w = w.dequantize()
+        except Exception:
+            pass
+    w = w.to(device=device, dtype=torch.float32)
+    if scale is not None and isinstance(scale, torch.Tensor):
+        try:
+            s = scale.detach().to(device=device, dtype=torch.float32)
+            w = w * s
+        except Exception:
+            pass
+    return w
+
+
+def _infer_module_in_dim(mod):
+    """Infer the expected input feature dimension of a Linear or Sequential projector."""
+    if isinstance(mod, nn.Linear):
+        return int(mod.in_features)
+    if hasattr(mod, "weight") and isinstance(mod.weight, torch.Tensor) and mod.weight.ndim == 2:
+        return int(mod.weight.shape[1])
+    if isinstance(mod, nn.Sequential):
+        for child in mod:
+            d = _infer_module_in_dim(child)
+            if d is not None:
+                return d
+    if hasattr(mod, "in_layer"):
+        return _infer_module_in_dim(mod.in_layer)
+    return None
+
+
+def _eval_module_fp32(mod, x_dev):
+    """Evaluate common projector modules in fp32 without mutating model weights or failing on CPU/FP8."""
+    if isinstance(mod, nn.Sequential):
+        h = x_dev
+        for child in mod:
+            h = _eval_module_fp32(child, h)
+        return h
+
+    cls_name = type(mod).__name__.lower()
+
+    # Linear layers (covers nn.Linear and comfy.ops Linear/FP8Linear)
+    if isinstance(mod, nn.Linear) or (
+        "linear" in cls_name and hasattr(mod, "weight") and isinstance(mod.weight, torch.Tensor) and mod.weight.ndim == 2
+    ):
+        scale = getattr(mod, "scale_weight", getattr(mod, "weight_scale", None))
+        w = _to_fp32_tensor(mod.weight, x_dev.device, scale=scale)
+        b = _to_fp32_tensor(getattr(mod, "bias", None), x_dev.device)
+        return F.linear(x_dev, w, b)
+
+    # RMSNorm (Lumina2 / ZIT / Qwen / Flux / Krea2)
+    if "rmsnorm" in cls_name:
+        eps = float(getattr(mod, "eps", getattr(mod, "variance_epsilon", 1e-6)))
+        rms = torch.rsqrt(x_dev.pow(2).mean(dim=-1, keepdim=True) + eps)
+        out = x_dev * rms
+        w_raw = getattr(mod, "weight", None)
+        if w_raw is not None:
+            w = _to_fp32_tensor(w_raw, x_dev.device)
+            out = out * w
+        return out
+
+    # LayerNorm
+    if isinstance(mod, nn.LayerNorm) or "layernorm" in cls_name:
+        eps = float(getattr(mod, "eps", 1e-5))
+        norm_shape = tuple(getattr(mod, "normalized_shape", (x_dev.shape[-1],)))
+        w = _to_fp32_tensor(getattr(mod, "weight", None), x_dev.device)
+        b = _to_fp32_tensor(getattr(mod, "bias", None), x_dev.device)
+        return F.layer_norm(x_dev, norm_shape, w, b, eps)
+
+    # Activations & Dropout
+    if isinstance(mod, nn.Dropout):
+        return x_dev
+    if isinstance(mod, (nn.SiLU, nn.GELU, nn.ReLU, nn.Tanh, nn.Identity, nn.Mish)):
+        return mod(x_dev)
+
+    # FLUX / SD3 MLPEmbedder pattern (in_layer -> silu -> out_layer)
+    if hasattr(mod, "in_layer") and hasattr(mod, "out_layer"):
+        h = _eval_module_fp32(mod.in_layer, x_dev)
+        act = getattr(mod, "silu", F.silu)
+        h = act(h)
+        return _eval_module_fp32(mod.out_layer, h)
+
+    # Fallback: direct forward pass using module's native device & dtype
     params = list(mod.parameters())
-    if not params:
-        return None
-    ref = params[0]
-    dev = ref.device
-    if dev.type == "meta":
-        return None
-
-    # Determine safe floating dtype for inference
-    if ref.dtype in (torch.float32, torch.float16, torch.bfloat16):
-        if dev.type == "cpu" and ref.dtype == torch.float16:
-            # CPU float16 Linear often fails; run on compute device or cast carefully
-            work_dtype = torch.float32
-        else:
-            work_dtype = ref.dtype
+    if params:
+        ref = params[0]
+        if ref.device.type == "meta":
+            raise RuntimeError("Module parameters are on meta device")
+        work_dtype = ref.dtype if ref.dtype in (torch.float32, torch.float16, torch.bfloat16) else torch.float32
+        yb = mod(x_dev.to(device=ref.device, dtype=work_dtype))
     else:
-        # Quantized weight (e.g., FP8 / NVFP4 / INT8) - ComfyUI ops accept bf16/fp16
-        work_dtype = torch.bfloat16 if dev.type != "cpu" else torch.float32
+        yb = mod(x_dev)
 
+    if isinstance(yb, (tuple, list)):
+        yb = yb[0]
+    return yb.to(device=x_dev.device, dtype=torch.float32)
+
+
+def _run_module_safely(mod, x_cpu, compute_device):
+    """Run a projector module in fp32 batches on compute_device, returning (tensor, error_str)."""
     chunks = []
-    batch_size = 64
+    batch_size = 256
     with torch.no_grad():
         for i in range(0, x_cpu.shape[0], batch_size):
-            xb = x_cpu[i:i + batch_size]
+            xb = x_cpu[i:i + batch_size].to(device=compute_device, dtype=torch.float32)
             try:
-                if dev.type == "cpu" and ref.dtype == torch.float16 and isinstance(mod, nn.Linear):
-                    yb = nn.functional.linear(
-                        xb.float(),
-                        mod.weight.detach().float(),
-                        mod.bias.detach().float() if mod.bias is not None else None,
-                    )
-                else:
-                    yb = mod(xb.to(device=dev, dtype=work_dtype))
-            except Exception:
-                # Retry with 3D [B, 1, D] input in case module expects sequence dim
-                yb = mod(xb.unsqueeze(1).to(device=dev, dtype=work_dtype)).squeeze(1)
-
-            if isinstance(yb, (tuple, list)):
-                yb = yb[0]
+                yb = _eval_module_fp32(mod, xb)
+            except Exception as e1:
+                try:
+                    yb = _eval_module_fp32(mod, xb.unsqueeze(1)).squeeze(1)
+                except Exception:
+                    return None, f"{type(e1).__name__}: {e1}"
             if not isinstance(yb, torch.Tensor):
-                return None
+                return None, f"Returned non-tensor type {type(yb).__name__}"
             chunks.append(yb.float().detach().cpu())
+    return torch.cat(chunks, dim=0), None
 
-    return torch.cat(chunks, dim=0)
+
+def _prepare_probe_slices(X_2d, split_k, proj_mod, compute_device):
+    """Reshape [M, K*d] -> [M, K, d] and optionally project each slice via proj_mod."""
+    M, D = X_2d.shape
+    if split_k > 1:
+        sub_d = D // split_k
+        slices = X_2d.reshape(M, split_k, sub_d)
+    else:
+        slices = X_2d.unsqueeze(1)
+
+    if proj_mod is not None:
+        K = slices.shape[1]
+        flat = slices.reshape(M * K, slices.shape[2])
+        proj_flat, err = _run_module_safely(proj_mod, flat, compute_device)
+        if err is not None or proj_flat is None:
+            return None, err
+        slices = proj_flat.reshape(M, K, proj_flat.shape[1])
+
+    return slices, None
 
 
-def _find_and_project_via_model(model, X_cpu, target_dims):
-    """Locate a text projector in model.diffusion_model mapping X_cpu -> target_dims."""
+def _find_and_project_via_model(model, X_cpu, target_dims, compute_device):
+    """Locate a text projector in model.diffusion_model mapping X_cpu (or its K slices) -> target_dims."""
+    debug_notes = []
     if model is None or X_cpu is None or not target_dims:
-        return None, None
+        return None, None, 1, None, debug_notes
 
     dm = getattr(getattr(model, "model", None), "diffusion_model", None)
     if dm is None:
-        return None, None
+        debug_notes.append("MODEL connected, but model.model.diffusion_model was not found.")
+        return None, None, 1, None, debug_notes
 
     src_dim = X_cpu.shape[1]
     candidate_paths = [
@@ -938,33 +1052,57 @@ def _find_and_project_via_model(model, X_cpu, target_dims):
             candidates.append((path, mod))
             tested.add(id(mod))
 
-    # Fallback: scan top-level children for Linear/Sequential matching src_dim
     for name, mod in dm.named_children():
         if id(mod) in tested:
             continue
-        if isinstance(mod, nn.Linear) and getattr(mod, "in_features", None) == src_dim:
+        in_d = _infer_module_in_dim(mod)
+        if in_d is not None and (in_d == src_dim or (in_d >= 512 and src_dim % in_d == 0 and 2 <= src_dim // in_d <= 32)):
             candidates.append((name, mod))
-        elif isinstance(mod, nn.Sequential):
-            linears = [m for m in mod.modules() if isinstance(m, nn.Linear)]
-            if linears and getattr(linears[0], "in_features", None) == src_dim:
+            tested.add(id(mod))
+
+    text_hints = ("cap", "txt", "text", "cond", "context", "prompt", "y_embed", "projector")
+    for name, mod in dm.named_modules():
+        if not name or id(mod) in tested:
+            continue
+        nl = name.lower()
+        if not any(h in nl for h in text_hints):
+            continue
+        if isinstance(mod, (nn.Linear, nn.Sequential)):
+            in_d = _infer_module_in_dim(mod)
+            if in_d is not None and (in_d == src_dim or (in_d >= 512 and src_dim % in_d == 0 and 2 <= src_dim // in_d <= 32)):
                 candidates.append((name, mod))
+                tested.add(id(mod))
 
     dummy = X_cpu[:2]
     for path, mod in candidates:
-        try:
-            test_out = _run_module_safely(mod, dummy)
-            if test_out is not None and test_out.ndim == 2 and test_out.shape[1] in target_dims:
-                full_out = _run_module_safely(mod, X_cpu)
-                if full_out is not None and full_out.shape[0] == X_cpu.shape[0]:
-                    return full_out, path
-        except Exception:
-            continue
+        in_d = _infer_module_in_dim(mod)
+        split_k = 1
+        if in_d is not None and in_d != src_dim and in_d >= 512 and src_dim % in_d == 0 and 2 <= src_dim // in_d <= 32:
+            split_k = src_dim // in_d
 
-    return None, None
+        test_slices, err = _prepare_probe_slices(dummy, split_k, mod, compute_device)
+        if err is not None:
+            debug_notes.append(f"Projector '{path}' failed: {err}")
+            continue
+        if test_slices is not None and test_slices.ndim == 3 and test_slices.shape[2] in target_dims:
+            full_slices, full_err = _prepare_probe_slices(X_cpu, split_k, mod, compute_device)
+            if full_err is None and full_slices is not None:
+                return full_slices, path, split_k, mod, debug_notes
+            debug_notes.append(f"Projector '{path}' batch run failed: {full_err}")
+        elif test_slices is not None:
+            debug_notes.append(
+                f"Projector '{path}' output dim={test_slices.shape[-1]} not in target dims {sorted(target_dims)[:6]}"
+            )
+
+    if not candidates:
+        child_names = [f"{n}({type(m).__name__})" for n, m in list(dm.named_children())[:12]]
+        debug_notes.append(f"No text projector found in {type(dm).__name__}. Top-level children: {', '.join(child_names)}")
+
+    return None, None, 1, None, debug_notes
 
 
 # ---------------------------------------------------------------------------
-# Fast Gram-matrix subspace probing math
+# Fast Gram-matrix subspace probing math (single-slice & multi-layer slice)
 # ---------------------------------------------------------------------------
 
 def _score_single_layer(layer, X_dev, X_norm, X_cent, X_cent_norm):
@@ -981,15 +1119,12 @@ def _score_single_layer(layer, X_dev, X_norm, X_cent, X_cent_norm):
     B = layer["up"].to(device=X_dev.device, dtype=torch.float32) * float(layer["scale"])
     A = layer["down"].to(device=X_dev.device, dtype=torch.float32)
 
-    # Tiny r x r Gram matrix: avoids materializing full m x n delta_W
     G_B = B.t() @ B
 
-    # Raw directional response
     Z_raw = X_dev @ A.t()
     sq_raw = torch.sum((Z_raw @ G_B) * Z_raw, dim=-1).clamp_min(0.0)
     raw_gain = torch.sqrt(sq_raw) / (X_norm + eps)
 
-    # Contrastive (mean-centered) directional response
     Z_cent = X_cent @ A.t()
     sq_cent = torch.sum((Z_cent @ G_B) * Z_cent, dim=-1).clamp_min(0.0)
     cent_gain = torch.sqrt(sq_cent) / (X_cent_norm + eps)
@@ -998,7 +1133,7 @@ def _score_single_layer(layer, X_dev, X_norm, X_cent, X_cent_norm):
 
 
 def _probe_subspace(layers, X_cpu, device, chunk_size=4096):
-    """Aggregate contrastive Z-scores and raw activation gains across matching layers."""
+    """Aggregate contrastive Z-scores and raw activation gains across matching layers for [N, d]."""
     if not layers or X_cpu is None or X_cpu.shape[0] == 0:
         return None
 
@@ -1006,7 +1141,6 @@ def _probe_subspace(layers, X_cpu, device, chunk_size=4096):
     mu_cpu = X_cpu.mean(dim=0, keepdim=True)
     X_cent_cpu = X_cpu - mu_cpu
 
-    # Evaluate centroid (neutral baseline) once per layer to compute lift
     total_weight = 0.0
     agg_z = torch.zeros(N, dtype=torch.float64)
     agg_raw = torch.zeros(N, dtype=torch.float64)
@@ -1035,11 +1169,9 @@ def _probe_subspace(layers, X_cpu, device, chunk_size=4096):
             raw_vec = torch.cat(raw_parts, dim=0)
             cent_vec = torch.cat(cent_parts, dim=0)
 
-            # Baseline neutral response on centroid mu
             base_rg, _ = _score_single_layer(layer, mu_dev, mu_norm, mu_dev, mu_norm)
             base_val = max(float(base_rg[0].item()), 1e-8)
 
-            # Standardize contrastive gain into Z-scores per layer so all layers vote fairly
             mean_c = cent_vec.mean()
             std_c = cent_vec.std().clamp_min(1e-8)
             z_vec = (cent_vec - mean_c) / std_c
@@ -1058,7 +1190,6 @@ def _probe_subspace(layers, X_cpu, device, chunk_size=4096):
     agg_lift /= total_weight
     baseline_raw = baseline_raw_weighted / total_weight
 
-    # Re-normalize final Z-score distribution cleanly
     final_z = (agg_z - agg_z.mean()) / agg_z.std().clamp_min(1e-8)
 
     return {
@@ -1071,28 +1202,77 @@ def _probe_subspace(layers, X_cpu, device, chunk_size=4096):
     }
 
 
-def _probe_single_vector_against_baseline(layers, vec_cpu, mu_cpu, baseline_raw, ref_raw_scores, device):
-    """Measure actual activation lift and Z-score of a synthesized prompt vector."""
-    if not layers or vec_cpu is None:
-        return None, None
-    x = vec_cpu.reshape(1, -1).to(device=device, dtype=torch.float32)
-    xc = (vec_cpu.reshape(1, -1) - mu_cpu).to(device=device, dtype=torch.float32)
-    xn = torch.linalg.norm(x, dim=-1).clamp_min(1e-8)
-    xcn = torch.linalg.norm(xc, dim=-1).clamp_min(1e-8)
+def _probe_subspace_multislice(layers, X_slices_cpu, device, chunk_size=4096):
+    """Probe [N, K, d] embeddings, centering each LLM layer slice independently before aggregation."""
+    if not layers or X_slices_cpu is None or X_slices_cpu.shape[0] == 0:
+        return None
 
-    total_w = 0.0
-    raw_sum = 0.0
+    K = X_slices_cpu.shape[1]
+    if K == 1:
+        out = _probe_subspace(layers, X_slices_cpu[:, 0, :], device, chunk_size=chunk_size)
+        if out is not None:
+            out["mu_slices"] = out["mu_cpu"]  # [1, d]
+        return out
+
+    z_list, raw_list, lift_list, base_list, mu_list = [], [], [], [], []
+    for k in range(K):
+        res_k = _probe_subspace(layers, X_slices_cpu[:, k, :], device, chunk_size=chunk_size)
+        if res_k is None:
+            continue
+        z_list.append(res_k["z_scores"])
+        raw_list.append(res_k["raw_scores"])
+        lift_list.append(res_k["lifts"])
+        base_list.append(res_k["baseline_raw"])
+        mu_list.append(res_k["mu_cpu"].squeeze(0))
+
+    if not z_list:
+        return None
+
+    z_mean = sum(z_list) / len(z_list)
+    final_z = (z_mean - z_mean.mean()) / z_mean.std().clamp_min(1e-8)
+    raw_mean = sum(raw_list) / len(raw_list)
+    lift_mean = sum(lift_list) / len(lift_list)
+    baseline_mean = sum(base_list) / len(base_list)
+
+    return {
+        "z_scores": final_z,
+        "raw_scores": raw_mean,
+        "lifts": lift_mean,
+        "baseline_raw": baseline_mean,
+        "raw_std": float(raw_mean.std().item()),
+        "mu_slices": torch.stack(mu_list, dim=0),
+    }
+
+
+def _probe_single_slices_against_baseline(layers, vec_slices_cpu, mu_slices, baseline_raw, ref_raw_scores, device):
+    """Measure actual activation lift and Z-score of a [1, K, d] prompt representation."""
+    if not layers or vec_slices_cpu is None:
+        return None, None
+    K = vec_slices_cpu.shape[1]
+    slice_raws = []
+
     with torch.no_grad():
-        for layer in layers:
-            w = ROLE_WEIGHTS.get(layer["role"], 0.5) * max(layer["rms"], 1e-6)
-            rg, _ = _score_single_layer(layer, x, xn, xc, xcn)
-            raw_sum += float(rg[0].item()) * w
-            total_w += w
+        for k in range(K):
+            x = vec_slices_cpu[:, k, :].to(device=device, dtype=torch.float32)
+            mu_k = mu_slices[k:k + 1].to(device=device, dtype=torch.float32)
+            xc = x - mu_k
+            xn = torch.linalg.norm(x, dim=-1).clamp_min(1e-8)
+            xcn = torch.linalg.norm(xc, dim=-1).clamp_min(1e-8)
 
-    if total_w <= 0:
+            total_w = 0.0
+            raw_sum = 0.0
+            for layer in layers:
+                w = ROLE_WEIGHTS.get(layer["role"], 0.5) * max(layer["rms"], 1e-6)
+                rg, _ = _score_single_layer(layer, x, xn, xc, xcn)
+                raw_sum += float(rg[0].item()) * w
+                total_w += w
+            if total_w > 0:
+                slice_raws.append(raw_sum / total_w)
+
+    if not slice_raws:
         return None, None
 
-    prompt_raw = raw_sum / total_w
+    prompt_raw = sum(slice_raws) / len(slice_raws)
     lift = prompt_raw / max(baseline_raw, 1e-8)
     ref_mean = float(ref_raw_scores.mean().item())
     ref_std = max(float(ref_raw_scores.std().item()), 1e-8)
@@ -1105,7 +1285,6 @@ def _scan_direct_token_embeddings(embed_layers, tokenizers, top_k):
     results = []
     for layer in embed_layers:
         out_dim, in_dim = layer["out_dim"], layer["in_dim"]
-        # Determine which axis is the vocabulary dimension
         if layer["diff"] is not None:
             W = layer["diff"].float()
             row_norms = torch.linalg.norm(W, dim=1) if out_dim >= in_dim else torch.linalg.norm(W, dim=0)
@@ -1113,17 +1292,14 @@ def _scan_direct_token_embeddings(embed_layers, tokenizers, top_k):
             B = layer["up"].float() * float(layer["scale"])
             A = layer["down"].float()
             if out_dim >= in_dim:
-                # Vocab is rows of B: norm of row i = sqrt(B_i (A A^T) B_i^T)
                 G_A = A @ A.t()
                 row_norms = torch.sqrt(torch.sum((B @ G_A) * B, dim=-1).clamp_min(0.0))
             else:
-                # Vocab is cols of A: norm of col j = sqrt(A_j^T (B^T B) A_j)
                 G_B = B.t() @ B
                 At = A.t()
                 row_norms = torch.sqrt(torch.sum((At @ G_B) * At, dim=-1).clamp_min(0.0))
 
         vsize = row_norms.shape[0]
-        # Match tokenizer by vocab size
         matched_tok = None
         for tname, tinfo in tokenizers.items():
             if abs(tinfo["vocab_size"] - vsize) <= 512:
@@ -1196,7 +1372,6 @@ def _synthesize_activating_prompt(
     contextual_ranked,
 ):
     """Compose a coherent natural or tag-based prompt from top activating signals."""
-    # Auto-detect style: CLIP-only SD1.5/SDXL -> tags; LLM-backed DiTs -> natural
     if prompt_style == "auto":
         if any(x in arch_hint.lower() for x in ("sd1.5", "sdxl", "clip-only")):
             eff_style = "tags"
@@ -1213,7 +1388,6 @@ def _synthesize_activating_prompt(
             if len(top_tag) <= 32:
                 triggers.append(top_tag)
 
-    # Add strong outlier tokens from Stage 1 static vocab probe
     for item in static_winners:
         if item["z"] >= 3.5 and _is_clean_word(item["token"]):
             tok = item["token"].strip()
@@ -1222,13 +1396,14 @@ def _synthesize_activating_prompt(
             if len(triggers) >= 3:
                 break
 
-    # Bucket contextual winners by category (only keep statistically elevated items)
+    if not triggers and not contextual_ranked:
+        return "", eff_style
+
     by_cat = collections.defaultdict(list)
     for item in contextual_ranked:
         if item["z"] >= 0.85:
             by_cat[item["category"]].append(item["concept"])
 
-    # Ensure we always have at least top-5 concepts even for flat/triggerless style LoRAs
     if not any(by_cat.values()) and contextual_ranked:
         for item in contextual_ranked[:6]:
             by_cat[item["category"]].append(item["concept"])
@@ -1245,26 +1420,29 @@ def _synthesize_activating_prompt(
     if eff_style == "tags":
         ordered = triggers + subj + app + cloth + setting + style + light + mood + extra
         final_tags = _dedup_phrases(ordered)[:12]
-        if not final_tags:
-            return "(insufficient weight signal to synthesize prompt)", eff_style
         return ", ".join(final_tags), eff_style
 
-    # Natural descriptive prompt assembly
     parts = []
     lead_style = " ".join(style[:2]) if style else ""
-    lead_subj = ", ".join(subj[:2]) if subj else "a detailed scene"
+    lead_subj = ", ".join(subj[:2]) if subj else ""
 
     if triggers:
         trig_str = ", ".join(triggers)
-        if lead_style:
+        if lead_style and lead_subj:
             parts.append(f"{trig_str}, a {lead_style} depiction of {lead_subj}")
-        else:
+        elif lead_subj:
             parts.append(f"{trig_str}, {lead_subj}")
-    else:
-        if lead_style:
-            parts.append(f"A {lead_style} depiction of {lead_subj}")
+        elif lead_style:
+            parts.append(f"{trig_str}, {lead_style} style")
         else:
-            parts.append(f"A detailed view of {lead_subj}")
+            parts.append(trig_str)
+    else:
+        if lead_style and lead_subj:
+            parts.append(f"A {lead_style} depiction of {lead_subj}")
+        elif lead_subj:
+            parts.append(f"A detailed depiction of {lead_subj}")
+        elif lead_style:
+            parts.append(f"A {lead_style} composition")
 
     if app:
         parts.append(f"featuring {', '.join(app)}")
@@ -1350,7 +1528,7 @@ class LoRA_Token_Probe:
         return "Generic LoRA"
 
     def _select_best_layers_for_dim(self, layers, dim, exclude_te=True):
-        """Pick layers matching input dim, preferring direct text-receiving layers."""
+        """Pick layers matching input dim, preferring direct text-receiving and earliest DiT layers."""
         matching = [
             l for l in layers
             if l["in_dim"] == dim and (not exclude_te or l["role"] not in ("token_embed", "text_encoder_early", "text_encoder_deep"))
@@ -1358,12 +1536,16 @@ class LoRA_Token_Probe:
         if not matching:
             return [], False
 
-        # Prefer direct text-interface layers + early blocks over deep visual blocks
-        priority_roles = {"cross_attn_text", "dit_text_input", "dit_joint_early"}
-        priority_layers = [l for l in matching if l["role"] in priority_roles]
-        if priority_layers:
-            return priority_layers, False
-        # Fallback: only deep diffusion blocks matched (e.g., face-only equalized LoRA)
+        direct_roles = {"cross_attn_text", "dit_text_input"}
+        direct_layers = [l for l in matching if l["role"] in direct_roles]
+        if direct_layers:
+            return direct_layers, False
+
+        early_roles = {"dit_block0", "dit_joint_early"}
+        early_layers = [l for l in matching if l["role"] in early_roles]
+        if early_layers:
+            return early_layers, False
+
         return matching, True
 
     def probe_lora(
@@ -1391,7 +1573,6 @@ class LoRA_Token_Probe:
         if lora is not None and isinstance(lora, dict) and len(lora) > 0:
             layers, skipped_layers = _parse_raw_lora_dict(lora)
             source_label = "LORA_MODEL (in-memory)"
-            # If user also picked a filename, read metadata only as reference
             if lora_name and lora_name != "None":
                 lp = folder_paths.get_full_path("loras", lora_name)
                 if lp:
@@ -1408,7 +1589,6 @@ class LoRA_Token_Probe:
                 lora_sd = comfy.utils.load_torch_file(lora_path, safe_load=True)
                 layers, skipped_layers = _parse_raw_lora_dict(lora_sd)
         else:
-            # Fallback to active patches on MODEL and/or CLIP
             src_parts = []
             if model is not None:
                 m_layers, m_skip = _extract_layers_from_patcher(model)
@@ -1438,7 +1618,6 @@ class LoRA_Token_Probe:
             print(log_text)
             return ("", log_text)
 
-        # Role breakdown
         role_counts = collections.Counter(l["role"] for l in layers)
         diff_count = sum(1 for l in layers if l["diff"] is not None)
         lowrank_count = len(layers) - diff_count
@@ -1453,21 +1632,18 @@ class LoRA_Token_Probe:
         static_winners_flat = []
 
         if probe_mode != "metadata_only" and clip is not None:
-            # 3A: Direct token_embedding patches
             embed_layers = [l for l in layers if l["role"] == "token_embed"]
             if embed_layers:
                 direct_embed_results = _scan_direct_token_embeddings(embed_layers, tokenizers, top_k)
                 for res in direct_embed_results:
                     static_winners_flat.extend(res["items"][:5])
 
-            # 3B: Text Encoder layers scanned against full static embedding table
             te_layers = [l for l in layers if l["role"] in ("text_encoder_early", "text_encoder_deep")]
             if te_layers and embeddings:
                 for emb_info in embeddings:
                     matched_te = [l for l in te_layers if l["in_dim"] == emb_info["dim"]]
                     if not matched_te:
                         continue
-                    # Prefer early TE layers if present
                     early_te = [l for l in matched_te if l["role"] == "text_encoder_early"]
                     active_te = early_te if early_te else matched_te
 
@@ -1498,7 +1674,6 @@ class LoRA_Token_Probe:
                     lifts = probe_out["lifts"]
                     raw_scores = probe_out["raw_scores"]
 
-                    # Collect top raw tokens and top clean human-readable words
                     scan_k = min(max(top_k * 8, 250), z_scores.shape[0])
                     top_vals, top_idxs = torch.topk(z_scores, k=scan_k)
 
@@ -1535,7 +1710,7 @@ class LoRA_Token_Probe:
                     })
                     static_winners_flat.extend(clean_top[:5])
 
-        # 4. Stage 2: Contextual Concept & Vocabulary Probe (UNet Cross-Attn & DiT Text Stream)
+        # 4. Stage 2: Contextual Concept & Vocabulary Probe
         contextual_ranked = []
         category_stats = []
         custom_ranked = []
@@ -1552,7 +1727,8 @@ class LoRA_Token_Probe:
         active_ctx_layers = []
         ctx_probe_out = None
         probe_bank = None
-        active_projector_path = None
+        active_split_k = 1
+        active_proj_mod = None
         used_pooled_branch = False
 
         if probe_mode != "metadata_only" and clip is not None:
@@ -1563,47 +1739,79 @@ class LoRA_Token_Probe:
 
                 cond_mat = probe_bank["cond"]
                 pooled_mat = probe_bank["pooled"]
+                cond_dim = probe_bank["cond_dim"]
 
-                # 4A: Try direct dimension match against diffusion model layers (SD1.5/SDXL attn2, DiT txt_in/cap_embedder)
-                X_probe = None
-                active_ctx_layers, deep_fb = self._select_best_layers_for_dim(layers, probe_bank["cond_dim"], exclude_te=True)
+                non_te_dims = {
+                    l["in_dim"] for l in layers
+                    if l["role"] not in ("token_embed", "text_encoder_early", "text_encoder_deep")
+                }
+
+                X_slices = None
+                proj_debug = []
+
+                # 4A: Direct match (SD1.5/SDXL attn2, direct txt_in/cap_embedder LoRAs)
+                active_ctx_layers, deep_fb = self._select_best_layers_for_dim(layers, cond_dim, exclude_te=True)
                 if active_ctx_layers:
-                    X_probe = cond_mat
+                    X_slices, _ = _prepare_probe_slices(cond_mat, 1, None, compute_device)
                     contextual_meta["deep_fallback"] = deep_fb
-                else:
-                    # 4B: Try routing cond_mat through model's text projector (ZIT cap_embedder, FLUX txt_in, Krea2 txtfusion.projector)
-                    non_te_dims = {
-                        l["in_dim"] for l in layers
-                        if l["role"] not in ("token_embed", "text_encoder_early", "text_encoder_deep")
-                    }
-                    proj_X, proj_path = _find_and_project_via_model(model, cond_mat, non_te_dims)
-                    if proj_X is not None:
-                        active_ctx_layers, deep_fb = self._select_best_layers_for_dim(layers, proj_X.shape[1], exclude_te=True)
+
+                # 4B: Multi-layer concatenated LLM hidden states (e.g., Krea 2: 17920 = 7 x 2560 -> txtfusion)
+                if X_slices is None:
+                    div_candidates = []
+                    for d in sorted(non_te_dims, reverse=True):
+                        if d >= 512 and cond_dim > d and cond_dim % d == 0:
+                            k_split = cond_dim // d
+                            if 2 <= k_split <= 32:
+                                cand_layers, cand_deep_fb = self._select_best_layers_for_dim(layers, d, exclude_te=True)
+                                if cand_layers:
+                                    div_candidates.append((0 if not cand_deep_fb else 1, -d, k_split, cand_layers, cand_deep_fb))
+                    if div_candidates:
+                        div_candidates.sort()
+                        _, _, k_split, cand_layers, cand_deep_fb = div_candidates[0]
+                        X_slices, _ = _prepare_probe_slices(cond_mat, k_split, None, compute_device)
+                        active_ctx_layers = cand_layers
+                        active_split_k = k_split
+                        contextual_meta["projector"] = f"multi-layer split {cond_dim} -> {k_split}x{cond_dim // k_split}"
+                        contextual_meta["deep_fallback"] = cand_deep_fb
+
+                # 4C: Route through base model's text projector (ZIT cap_embedder, FLUX txt_in, Krea 2 txtfusion.projector)
+                if X_slices is None:
+                    proj_slices, proj_path, split_k, proj_mod, proj_debug = _find_and_project_via_model(
+                        model, cond_mat, non_te_dims, compute_device
+                    )
+                    if proj_slices is not None:
+                        active_ctx_layers, deep_fb = self._select_best_layers_for_dim(layers, proj_slices.shape[2], exclude_te=True)
                         if active_ctx_layers:
-                            X_probe = proj_X
-                            active_projector_path = proj_path
-                            contextual_meta["projector"] = proj_path
+                            X_slices = proj_slices
+                            active_split_k = split_k
+                            active_proj_mod = proj_mod
+                            if split_k > 1:
+                                contextual_meta["projector"] = (
+                                    f"split {cond_dim}->{split_k}x{cond_dim // split_k} + {proj_path} -> {proj_slices.shape[2]}"
+                                )
+                            else:
+                                contextual_meta["projector"] = f"{proj_path} -> {proj_slices.shape[2]}"
                             contextual_meta["deep_fallback"] = deep_fb
 
-                    # 4C: Try pooled CLIP output (e.g. vector_in / y_embedder)
-                    if X_probe is None and pooled_mat is not None:
-                        active_ctx_layers, deep_fb = self._select_best_layers_for_dim(layers, pooled_mat.shape[1], exclude_te=True)
-                        if active_ctx_layers:
-                            X_probe = pooled_mat
-                            used_pooled_branch = True
-                            contextual_meta["projector"] = "pooled_output"
-                            contextual_meta["deep_fallback"] = deep_fb
+                # 4D: Pooled CLIP output (e.g. vector_in / y_embedder)
+                if X_slices is None and pooled_mat is not None:
+                    active_ctx_layers, deep_fb = self._select_best_layers_for_dim(layers, pooled_mat.shape[1], exclude_te=True)
+                    if active_ctx_layers:
+                        X_slices, _ = _prepare_probe_slices(pooled_mat, 1, None, compute_device)
+                        used_pooled_branch = True
+                        contextual_meta["projector"] = "pooled_output"
+                        contextual_meta["deep_fallback"] = deep_fb
 
-                    # 4D: Fallback if LoRA ONLY has TE layers matching cond_dim
-                    if X_probe is None:
-                        te_match = [l for l in layers if l["in_dim"] == probe_bank["cond_dim"]]
-                        if te_match:
-                            active_ctx_layers = te_match
-                            X_probe = cond_mat
-                            contextual_meta["projector"] = "text_encoder_direct"
+                # 4E: Fallback if LoRA only modifies Text Encoder layers matching cond_dim
+                if X_slices is None:
+                    te_match = [l for l in layers if l["in_dim"] == cond_dim]
+                    if te_match:
+                        active_ctx_layers = te_match
+                        X_slices, _ = _prepare_probe_slices(cond_mat, 1, None, compute_device)
+                        contextual_meta["projector"] = "text_encoder_direct"
 
-                if X_probe is not None and active_ctx_layers:
-                    ctx_probe_out = _probe_subspace(active_ctx_layers, X_probe, compute_device)
+                if X_slices is not None and active_ctx_layers:
+                    ctx_probe_out = _probe_subspace_multislice(active_ctx_layers, X_slices, compute_device)
                     if ctx_probe_out is not None:
                         contextual_meta["status"] = "ok"
                         contextual_meta["probed_layers"] = len(active_ctx_layers)
@@ -1624,7 +1832,6 @@ class LoRA_Token_Probe:
                                 "raw": float(raw_scores[idx].item()),
                             })
 
-                        # Per-category summary (mean of top-3 Z-scores per category)
                         cat_buckets = collections.defaultdict(list)
                         for item in contextual_ranked:
                             if item["category"] != "vocab":
@@ -1645,20 +1852,20 @@ class LoRA_Token_Probe:
                                 "Results reflect coarse visual-semantic alignment and may be noisier."
                             )
 
-                        # 4E: Evaluate user's custom_probe_words if provided
                         custom_list = [w.strip() for w in re.split(r"[,\n;]+", custom_probe_words or "") if w.strip()]
                         if custom_list:
-                            dm = getattr(getattr(model, "model", None), "diffusion_model", None) if model is not None else None
-                            proj_mod = _get_nested_attr(dm, active_projector_path) if (dm is not None and active_projector_path) else None
                             for cand in custom_list:
                                 try:
                                     c, p, toks = _encode_clip_single(clip, f"{probe_bank['template_prefix']}{cand}")
-                                    vec = p.reshape(1, -1).float().cpu() if (used_pooled_branch and isinstance(p, torch.Tensor)) else _extract_concept_vector(c, toks, probe_bank["prefix_ids"]).unsqueeze(0)
-                                    if proj_mod is not None:
-                                        vec = _run_module_safely(proj_mod, vec)
-                                    if vec is not None:
-                                        c_lift, c_z = _probe_single_vector_against_baseline(
-                                            active_ctx_layers, vec, ctx_probe_out["mu_cpu"],
+                                    vec_2d = (
+                                        p.reshape(1, -1).float().cpu()
+                                        if (used_pooled_branch and isinstance(p, torch.Tensor))
+                                        else _extract_concept_vector(c, toks, probe_bank["prefix_ids"]).unsqueeze(0)
+                                    )
+                                    c_slices, _ = _prepare_probe_slices(vec_2d, active_split_k, active_proj_mod, compute_device)
+                                    if c_slices is not None:
+                                        c_lift, c_z = _probe_single_slices_against_baseline(
+                                            active_ctx_layers, c_slices, ctx_probe_out["mu_slices"],
                                             ctx_probe_out["baseline_raw"], ctx_probe_out["raw_scores"], compute_device
                                         )
                                         if c_lift is not None:
@@ -1667,16 +1874,18 @@ class LoRA_Token_Probe:
                                     pass
                             custom_ranked.sort(key=lambda x: x["z"], reverse=True)
                 else:
-                    non_te_dims = sorted({
-                        l["in_dim"] for l in layers
-                        if l["role"] not in ("token_embed", "text_encoder_early", "text_encoder_deep")
-                    })
                     contextual_meta["status"] = "dim_mismatch"
                     diagnostics.append(
-                        f"Dimension mismatch: CLIP output dim={probe_bank['cond_dim']}, while LoRA diffusion layers "
-                        f"expect in_dim in {non_te_dims[:6]}. Connect the base MODEL pin so the node can route "
-                        f"embeddings through the model's text projector (cap_embedder / txt_in / txtfusion.projector)."
+                        f"Dimension mismatch: CLIP output dim={cond_dim}, while LoRA diffusion layers "
+                        f"expect in_dim in {sorted(non_te_dims)[:6]}."
                     )
+                    if model is None:
+                        diagnostics.append(
+                            "MODEL pin is not connected. Connect the base MODEL so the node can route embeddings "
+                            "through the model's text projector (cap_embedder / txt_in / txtfusion.projector)."
+                        )
+                    else:
+                        diagnostics.extend(proj_debug)
             except Exception as e:
                 contextual_meta["status"] = "error"
                 diagnostics.append(f"Contextual probe error: {e}")
@@ -1701,24 +1910,19 @@ class LoRA_Token_Probe:
             and ctx_probe_out is not None
             and probe_bank is not None
             and suggested_prompt
-            and not suggested_prompt.startswith("(")
         ):
             try:
                 c, p, toks = _encode_clip_single(clip, suggested_prompt)
                 if used_pooled_branch and isinstance(p, torch.Tensor):
-                    p_vec = p.reshape(1, -1).float().cpu()
+                    p_vec_2d = p.reshape(1, -1).float().cpu()
                 else:
-                    p_vec = _extract_concept_vector(c, toks, None).unsqueeze(0)
-                if active_projector_path and model is not None:
-                    dm = getattr(getattr(model, "model", None), "diffusion_model", None)
-                    proj_mod = _get_nested_attr(dm, active_projector_path) if dm is not None else None
-                    if proj_mod is not None:
-                        p_vec = _run_module_safely(proj_mod, p_vec)
-                if p_vec is not None:
-                    verify_lift, verify_z = _probe_single_vector_against_baseline(
+                    p_vec_2d = _extract_concept_vector(c, toks, probe_bank["empty_ids"]).unsqueeze(0)
+                p_slices, _ = _prepare_probe_slices(p_vec_2d, active_split_k, active_proj_mod, compute_device)
+                if p_slices is not None:
+                    verify_lift, verify_z = _probe_single_slices_against_baseline(
                         active_ctx_layers,
-                        p_vec,
-                        ctx_probe_out["mu_cpu"],
+                        p_slices,
+                        ctx_probe_out["mu_slices"],
                         ctx_probe_out["baseline_raw"],
                         ctx_probe_out["raw_scores"],
                         compute_device,
@@ -1743,14 +1947,14 @@ class LoRA_Token_Probe:
         cache_str = "HIT" if contextual_meta["cache_hit"] else "BUILT"
         if contextual_meta["status"] == "skipped":
             cache_str = "N/A"
-        lines.append(f"Probe Mode:    {probe_mode} | Cache: {cache_str} | Time: {elapsed:.3f} s")
+        lines.append(f"Probe Mode:    {probe_mode} | Cache: {cache_str} ({CACHE_VERSION}) | Time: {elapsed:.3f} s")
 
         if layers:
             lines.append("")
             lines.append("--- LoRA Layer Breakdown ---")
             for role in (
                 "token_embed", "text_encoder_early", "text_encoder_deep",
-                "cross_attn_text", "dit_text_input", "dit_joint_early", "diffusion_deep",
+                "cross_attn_text", "dit_text_input", "dit_block0", "dit_joint_early", "diffusion_deep",
             ):
                 cnt = role_counts.get(role, 0)
                 if cnt > 0:
@@ -1829,10 +2033,13 @@ class LoRA_Token_Probe:
 
         lines.append("")
         lines.append("--- Synthesized Optimal Activating Prompt ---")
-        lines.append(f"  Style: {eff_style} | Source: {prompt_source}")
-        if verify_lift is not None:
-            lines.append(f"  Verified Activation Lift: {verify_lift:.2f}x over neutral baseline (Z={verify_z:+.2f})")
-        lines.append(f"  >>> {suggested_prompt}")
+        if suggested_prompt:
+            lines.append(f"  Style: {eff_style} | Source: {prompt_source}")
+            if verify_lift is not None:
+                lines.append(f"  Verified Activation Lift: {verify_lift:.2f}x over neutral baseline (Z={verify_z:+.2f})")
+            lines.append(f"  >>> {suggested_prompt}")
+        else:
+            lines.append("  (No prompt synthesized — see Diagnostics below)")
 
         if diagnostics:
             lines.append("")
