@@ -1,5 +1,6 @@
 import os
 import re
+import sys
 import json
 import time
 import math
@@ -21,66 +22,237 @@ except ImportError:
     HAS_SAFETENSORS = False
 
 
-CACHE_VERSION = "v3"
+CACHE_VERSION = "v4"
 CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cache")
 
-# Curated multi-category concept bank for universal contextual probing
-CURATED_CONCEPTS = {
+SCORING_METHODS = {
+    "consensus_spectral (balanced, anti-outlier)": "consensus_spectral",
+    "whitened_zca (anti-hub LLM)": "whitened_zca",
+    "spectral_svd (top singular directions)": "spectral_svd",
+    "raw_gain (baseline)": "raw_gain",
+}
+
+NOISE_GUARD_MODES = {
+    "auto (domain-only on high noise)": "auto",
+    "strict (domain-only unless direct text layers)": "strict",
+    "off (always synthesize full prompt)": "off",
+}
+
+
+# ---------------------------------------------------------------------------
+# Curated Visual Concept Banks (Zero Code/Prose Glue Noise)
+# ---------------------------------------------------------------------------
+
+CORE_CONCEPTS = {
     "subject": [
-        "woman", "man", "young woman", "girl", "boy", "portrait", "close-up face",
-        "full body", "couple", "elderly person", "cat", "dog", "wolf", "dragon",
-        "bird", "horse", "robot", "mecha", "cyborg", "monster", "car", "motorcycle",
-        "spaceship", "architecture", "castle", "house", "food", "flower", "tree",
-        "sword", "guitar", "jewelry", "still life", "crowd", "silhouette",
+        "woman", "young woman", "man", "girl", "boy", "elderly person", "couple",
+        "crowd", "silhouette", "cat", "dog", "wolf", "fox", "horse", "bird",
+        "dragon", "monster", "robot", "mecha", "cyborg", "angel", "demon",
+        "knight", "samurai", "witch", "astronaut", "car", "sports car",
+        "motorcycle", "spaceship", "architecture", "castle", "house",
+        "skyscrapers", "flower", "tree", "food", "sword", "guitar", "jewelry",
+        "still life", "product shot",
     ],
-    "style": [
-        "photorealistic", "candid photograph", "film photography", "anime", "manga",
-        "cel shading", "digital illustration", "oil painting", "watercolor",
-        "charcoal sketch", "pencil drawing", "ink drawing", "3d render",
-        "octane render", "unreal engine", "claymation", "pixel art", "voxel art",
-        "comic book", "pop art", "art nouveau", "baroque", "impressionism",
-        "surrealism", "minimalism", "cyberpunk", "steampunk", "gothic",
-        "fantasy art", "sci-fi concept art", "vintage retro", "poster art",
-        "flat vector", "chibi", "dark fantasy",
+    "framing_pose": [
+        "portrait", "headshot", "close-up face", "extreme close-up",
+        "upper body", "cowboy shot", "full body", "from behind",
+        "profile view", "looking at viewer", "looking away", "selfie",
+        "mirror selfie", "sitting", "standing", "walking", "running",
+        "reclining", "action pose", "candid pose",
     ],
     "appearance": [
-        "long hair", "short hair", "blonde hair", "dark hair", "red hair",
-        "silver hair", "curly hair", "braids", "ponytail", "freckles",
-        "blue eyes", "green eyes", "glowing eyes", "glasses", "beard",
-        "mustache", "tattoo", "scar", "makeup", "red lipstick", "pale skin",
-        "tanned skin", "muscular", "athletic", "wings",
+        "long hair", "short hair", "bob haircut", "blonde hair", "dark hair",
+        "black hair", "brown hair", "red hair", "silver hair", "pink hair",
+        "curly hair", "wavy hair", "straight hair", "braids", "ponytail",
+        "freckles", "blue eyes", "green eyes", "brown eyes", "glowing eyes",
+        "glasses", "sunglasses", "beard", "mustache", "tattoo", "scar",
+        "natural makeup", "red lipstick", "pale skin", "tanned skin",
+        "dark skin", "muscular", "athletic", "curvy", "slim", "smiling",
+        "serious expression", "wings", "horns", "elf ears",
     ],
     "clothing": [
-        "evening dress", "casual outfit", "business suit", "leather jacket",
-        "denim jacket", "hoodie", "t-shirt", "jeans", "school uniform", "kimono",
-        "medieval armor", "tactical gear", "futuristic suit", "cloak", "wizard robe",
-        "swimsuit", "lingerie", "gothic dress", "wedding dress", "hat", "helmet",
-        "crown", "sunglasses", "boots", "necklace",
+        "casual outfit", "evening dress", "summer dress", "gothic dress",
+        "wedding dress", "business suit", "leather jacket", "denim jacket",
+        "trench coat", "hoodie", "t-shirt", "sweater", "jeans", "skirt",
+        "school uniform", "kimono", "medieval armor", "tactical gear",
+        "futuristic bodysuit", "cloak", "wizard robe", "swimsuit", "bikini",
+        "lingerie", "athletic wear", "hat", "helmet", "crown", "boots",
+        "necklace", "earrings",
+    ],
+    "style": [
+        "photorealistic", "candid photograph", "editorial fashion photography",
+        "street photography", "film photography", "analog 35mm photo",
+        "polaroid photo", "documentary photo", "anime", "manga",
+        "cel shading", "chibi", "digital illustration", "concept art",
+        "fantasy art", "dark fantasy", "sci-fi art", "oil painting",
+        "watercolor painting", "gouache painting", "acrylic painting",
+        "charcoal sketch", "pencil drawing", "ink lineart", "comic book",
+        "3d render", "octane render", "unreal engine", "claymation",
+        "pixel art", "voxel art", "low poly 3d", "flat vector illustration",
+        "poster art", "pop art", "art nouveau", "baroque", "impressionism",
+        "surrealism", "cyberpunk", "steampunk", "gothic art", "vintage retro",
     ],
     "setting": [
-        "city street", "alleyway", "neon city", "forest", "mountains", "beach",
-        "ocean", "desert", "snowy landscape", "bedroom", "living room", "cafe",
-        "library", "studio backdrop", "white background", "black background",
-        "castle interior", "cathedral", "ancient ruins", "outer space", "underwater",
-        "garden", "sunset sky", "rainy street", "foggy woods",
+        "city street", "alleyway", "neon cyberpunk city", "cafe", "restaurant",
+        "bedroom", "living room", "modern interior", "library", "office",
+        "studio backdrop", "white background", "black background",
+        "gray studio backdrop", "forest", "foggy woods", "mountains", "beach",
+        "ocean", "desert", "snowy landscape", "flower garden", "park",
+        "rainy street", "sunset sky", "night sky", "castle interior",
+        "cathedral", "ancient ruins", "abandoned building", "outer space",
+        "underwater", "rooftop",
     ],
     "lighting_camera": [
-        "cinematic lighting", "studio lighting", "natural window light", "golden hour",
-        "dramatic shadows", "chiaroscuro", "rim lighting", "backlit", "neon glow",
-        "candlelight", "soft diffused light", "overcast light", "bokeh",
-        "shallow depth of field", "close-up shot", "wide angle", "macro photography",
-        "fisheye lens", "dutch angle", "top-down view", "film grain", "35mm lens",
-        "85mm portrait", "monochrome black and white", "high contrast",
+        "cinematic lighting", "studio lighting", "natural window light",
+        "golden hour", "blue hour", "overcast soft light", "dramatic shadows",
+        "chiaroscuro", "rim lighting", "backlit", "volumetric light",
+        "neon glow", "candlelight", "harsh direct flash", "bokeh",
+        "shallow depth of field", "wide angle", "macro photography",
+        "fisheye lens", "dutch angle", "top-down view", "low angle shot",
+        "85mm portrait lens", "50mm lens", "film grain", "motion blur",
+        "lens flare",
     ],
-    "mood_aesthetic": [
-        "vibrant colors", "pastel palette", "muted earthy tones", "neon palette",
-        "warm tones", "cool blue tones", "ethereal dreamy", "dark moody",
-        "horror creepy", "cozy peaceful", "epic dramatic", "gritty raw",
-        "glossy shiny", "matte texture", "ornate intricate", "weathered worn",
-        "minimalist clean", "dynamic motion", "soft focus", "razor sharp focus",
-        "heavy brushstrokes", "halftone dots", "glitch effect",
-        "cinematic color grading", "high detail",
+    "mood_color": [
+        "vibrant colors", "pastel palette", "muted earthy tones",
+        "warm color palette", "cool blue tones", "neon color palette",
+        "monochrome black and white", "sepia tone", "high contrast",
+        "low key dark moody", "bright airy", "ethereal dreamy",
+        "cozy peaceful", "epic dramatic", "gritty raw", "horror creepy",
+        "minimalist clean", "ornate intricate", "glossy reflective",
+        "matte texture", "weathered worn", "heavy brushstrokes",
+        "halftone dots", "glitch effect", "cinematic color grading",
+        "razor sharp detail",
     ],
+}
+
+# Extended visual/caption vocabulary used in 'deep' mode (all visual, zero code keywords)
+EXTENDED_VISUAL_CONCEPTS = {
+    "subject": [
+        "ballerina", "bride", "model", "singer", "musician", "soldier",
+        "detective", "pirate", "cowboy", "ninja", "elf", "vampire", "fairy",
+        "mermaid", "goddess", "queen", "king", "wizard", "clown", "statue",
+        "sculpture", "doll", "mannequin", "skeleton", "skull", "ghost",
+        "alien", "dinosaur", "lion", "tiger", "bear", "deer", "owl", "eagle",
+        "butterfly", "snake", "whale", "shark", "koi fish", "bonsai tree",
+        "mushroom", "rose", "cherry blossom", "vintage car", "train",
+        "sailboat", "airplane", "tank", "bicycle", "watch", "perfume bottle",
+        "coffee cup", "cake", "ramen", "cocktail", "book", "lantern",
+        "crystal", "gemstone", "logo design", "typography", "tarot card",
+    ],
+    "appearance": [
+        "messy hair", "wet hair", "bangs", "updo hairstyle", "bun hairstyle",
+        "bald", "white hair", "blue hair", "green hair", "purple hair",
+        "grey eyes", "hazel eyes", "red eyes", "closed eyes", "wink",
+        "smoky eyeshadow", "eyeliner", "blush", "piercing", "nose ring",
+        "porcelain skin", "wet skin", "sweat", "rosy cheeks", "dimples",
+        "laughing", "pouting", "crying", "angry expression", "surprised",
+        "seductive gaze", "stoic", "asian woman", "european woman",
+        "black woman", "latina woman", "middle eastern woman",
+        "east asian", "nordic", "redhead", "brunette", "blonde",
+    ],
+    "clothing": [
+        "silk dress", "velvet dress", "cocktail dress", "mini skirt",
+        "pleated skirt", "crop top", "blouse", "corset", "blazer", "vest",
+        "cardigan", "oversized jacket", "bomber jacket", "fur coat",
+        "raincoat", "jumpsuit", "overalls", "shorts", "leggings",
+        "stockings", "fishnets", "high heels", "sneakers", "gloves",
+        "scarf", "choker", "tiara", "veil", "beret", "baseball cap",
+        "cowboy hat", "witch hat", "mask", "cape", "streetwear",
+        "techwear", "cyberpunk outfit", "victorian dress", "hanfu", "sari",
+        "military uniform", "nurse uniform", "maid outfit", "lab coat",
+        "spacesuit", "barefoot", "topless", "nude",
+    ],
+    "style": [
+        "studio portrait", "glamour photography", "boudoir photography",
+        "paparazzi photo", "disposable camera", "kodak portra",
+        "cinestill 800t", "medium format film", "daguerreotype",
+        "infrared photography", "long exposure", "double exposure",
+        "tilt-shift", "isometric art", "ukiyo-e", "sumi-e ink wash",
+        "stained glass", "mosaic", "embroidery", "origami", "papercraft",
+        "woodcut print", "linocut", "etching", "pastel chalk",
+        "colored pencil", "ballpoint pen", "marker drawing", "graffiti",
+        "street mural", "synthwave", "vaporwave", "solarpunk", "dieselpunk",
+        "brutalism", "art deco", "rococo", "renaissance painting",
+        "pre-raphaelite", "cybernetic", "biomimetic", "retro anime 90s",
+        "ghibli style", "pixar 3d style", "blender cycles", "zbrush sculpt",
+        "figurine", "miniature diorama", "blueprint schematic",
+    ],
+    "setting": [
+        "hotel room", "bathroom", "kitchen", "balcony", "staircase",
+        "elevator", "subway station", "train interior", "car interior",
+        "bar", "nightclub", "concert stage", "theater", "museum",
+        "art gallery", "greenhouse", "conservatory", "swimming pool",
+        "gym", "classroom", "hospital", "laboratory", "workshop", "garage",
+        "market street", "japanese alley", "paris street", "new york street",
+        "venice canal", "bridge", "harbor", "lighthouse", "cliff", "waterfall",
+        "lake", "river", "meadow", "wheat field", "bamboo forest", "jungle",
+        "volcano", "cave", "glacier", "canyon", "space station", "alien planet",
+        "futuristic corridor", "cyberpunk lab", "throne room", "dungeon",
+        "graveyard", "battlefield", "clouds",
+    ],
+    "lighting_camera": [
+        "softbox lighting", "butterfly lighting", "rembrandt lighting",
+        "split lighting", "silhouette lighting", "neon rim light",
+        "sunbeams", "god rays", "dappled sunlight", "window blinds shadows",
+        "moonlight", "firelight", "bioluminescence", "fluorescent light",
+        "underwater caustics", "fog", "mist", "haze", "smoke", "raindrops",
+        "snowflakes", "sparks", "petals", "confetti", "reflections",
+        "puddle reflection", "mirror reflection", "vignette",
+        "chromatic aberration", "halation", "bloom", "depth of field",
+        "panoramic", "telephoto 135mm", "24mm wide lens", "drone aerial view",
+        "over the shoulder", "point of view", "symmetrical composition",
+    ],
+    "mood_color": [
+        "teal and orange", "cyberpunk magenta cyan", "monochromatic red",
+        "monochromatic blue", "golden warm glow", "emerald green",
+        "crimson red", "obsidian black", "ivory white", "iridescent",
+        "holographic", "metallic chrome", "brushed gold", "rusty metal",
+        "cracked stone", "wet pavement", "velvet fabric", "silk fabric",
+        "lace texture", "denim texture", "leather texture", "wood grain",
+        "translucent glass", "frosted glass", "crystalline", "liquid water",
+        "flames fire", "electric lightning", "melancholic", "romantic",
+        "nostalgic", "serene", "mysterious", "ominous", "whimsical",
+        "luxurious", "minimalist", "chaotic", "hyperdetailed", "soft glow",
+    ],
+}
+
+# Mutually exclusive concept groups so synthesized prompts never contradict themselves
+CONFLICT_GROUPS = {
+    "hair_color": {
+        "blonde hair", "dark hair", "black hair", "brown hair", "red hair",
+        "silver hair", "white hair", "pink hair", "blue hair", "green hair",
+        "purple hair", "redhead", "brunette", "blonde",
+    },
+    "hair_length": {
+        "long hair", "short hair", "bob haircut", "bald",
+    },
+    "hair_texture": {
+        "curly hair", "wavy hair", "straight hair",
+    },
+    "eye_color": {
+        "blue eyes", "green eyes", "brown eyes", "grey eyes", "hazel eyes",
+        "red eyes", "glowing eyes",
+    },
+    "skin_tone": {
+        "pale skin", "tanned skin", "dark skin", "porcelain skin",
+    },
+    "shot_scale": {
+        "extreme close-up", "close-up face", "headshot", "portrait",
+        "upper body", "cowboy shot", "full body", "wide angle",
+        "macro photography", "panoramic", "drone aerial view",
+    },
+    "color_scheme": {
+        "monochrome black and white", "sepia tone", "vibrant colors",
+        "pastel palette", "muted earthy tones", "neon color palette",
+        "teal and orange",
+    },
+    "plain_bg": {
+        "white background", "black background", "gray studio backdrop",
+    },
+    "lighting_key": {
+        "low key dark moody", "bright airy", "harsh direct flash",
+        "soft diffused light", "overcast soft light",
+    },
 }
 
 STOP_WORDS = {
@@ -101,15 +273,32 @@ ROLE_WEIGHTS = {
     "text_encoder_early": 3.0,
     "cross_attn_text": 3.0,
     "dit_text_input": 3.0,
+    "dit_text_secondary": 1.2,
     "dit_block0": 2.0,
-    "text_encoder_deep": 1.2,
-    "dit_joint_early": 1.0,
+    "text_encoder_deep": 1.0,
+    "dit_joint_early": 0.9,
     "diffusion_deep": 0.35,
 }
 
+# Leaf layer names that receive rotated attention/MLP outputs rather than the text residual stream
+_NON_RESIDUAL_LEAVES = {
+    "wo", "o_proj", "out_proj", "c_proj", "proj_out", "to_out",
+    "down", "down_proj", "fc2", "w2", "linear2",
+}
+
+
+def _safe_console_print(text):
+    """Print to stdout without crashing on Windows cp1251/cp1252 consoles."""
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+        safe = text.encode(enc, errors="replace").decode(enc, errors="replace")
+        print(safe)
+
 
 # ---------------------------------------------------------------------------
-# Metadata & LoRA parsing utilities
+# Metadata & LoRA Layer Parsing
 # ---------------------------------------------------------------------------
 
 def _read_safetensors_metadata(filepath):
@@ -185,6 +374,66 @@ def _extract_metadata_summary(meta):
     return info
 
 
+def _is_non_residual_projection(key_lower):
+    """Return True if layer takes rotated attention/MLP output rather than residual stream."""
+    parts = [p for p in re.split(r"[._/]+", key_lower) if p and p != "weight"]
+    if not parts:
+        return False
+
+    leaf = parts[-1]
+    prev = parts[-2] if len(parts) >= 2 else ""
+
+    if leaf in _NON_RESIDUAL_LEAVES:
+        return True
+    if leaf == "0" and prev in ("to_out", "out_proj"):
+        return True
+    if leaf == "2" and prev in ("net", "txt_mlp", "img_mlp", "mlp", "ff"):
+        return True
+    if leaf == "proj" and prev in ("attn", "txt_attn", "img_attn", "self_attn", "cross_attn"):
+        return True
+    return False
+
+
+def _extract_block_index(key):
+    """Extract numeric diffusion backbone block index (ignores text encoders & txtfusion)."""
+    kl = key.lower()
+    if any(x in kl for x in (
+        "txtfusion", "text_encoder", "text_model", "lora_te",
+        "clip_", "t5xxl", "umt5", "qwen", "gemma", "llama",
+    )):
+        return None
+    m = re.search(r"(?:blocks|double_blocks|single_blocks|joint_blocks|transformer_blocks|layers)[._](\d+)\b", kl)
+    return int(m.group(1)) if m else None
+
+
+def _summarize_block_coverage(layers):
+    """Format compact contiguous ranges of present diffusion blocks, e.g. '8..12, 18..22 (10 blocks, min=8, max=22)'."""
+    indices = sorted({l["block_idx"] for l in layers if l.get("block_idx") is not None})
+    if not indices:
+        return None, None
+    ranges = []
+    start = prev = indices[0]
+    for idx in indices[1:]:
+        if idx == prev + 1:
+            prev = idx
+        else:
+            ranges.append(f"{start}" if start == prev else f"{start}..{prev}")
+            start = prev = idx
+    ranges.append(f"{start}" if start == prev else f"{start}..{prev}")
+    summary = f"{', '.join(ranges)} ({len(indices)} blocks, min={indices[0]}, max={indices[-1]})"
+    return summary, indices[0]
+
+
+def _layer_effective_weight(layer, min_block=None):
+    """Compute layer voting weight with exponential depth decay for deep diffusion fallback blocks."""
+    w = ROLE_WEIGHTS.get(layer["role"], 0.5) * max(layer["rms"], 1e-6)
+    b_idx = layer.get("block_idx")
+    if layer["role"] == "diffusion_deep" and b_idx is not None:
+        rel_depth = max(0, b_idx - (min_block if min_block is not None else 0))
+        w *= math.exp(-0.25 * rel_depth)
+    return w
+
+
 def _classify_layer_role(key, out_dim, in_dim):
     """Classify a LoRA layer's architectural role from its key name."""
     kl = key.lower()
@@ -192,6 +441,9 @@ def _classify_layer_role(key, out_dim, in_dim):
     if any(x in kl for x in ("token_embedding", "embed_tokens", "word_embeddings", "shared.weight")) or kl.endswith("shared"):
         if max(out_dim, in_dim) >= 8000:
             return "token_embed"
+
+    if _is_non_residual_projection(kl):
+        return "non_residual"
 
     is_te = any(
         x in kl for x in (
@@ -210,15 +462,27 @@ def _classify_layer_role(key, out_dim, in_dim):
     ):
         return "cross_attn_text"
 
+    if "txtfusion" in kl:
+        if "projector" in kl:
+            return "dit_text_input"
+        if re.search(r"layerwise_blocks[._]0\b", kl) and "attn" in kl:
+            return "dit_text_input"
+        if re.search(r"refiner_blocks[._]0\b", kl) and "attn" in kl:
+            return "dit_text_input"
+        return "dit_text_secondary"
+
     if any(
         x in kl for x in (
             "txt_in", "cap_embedder", "context_embedder", "text_embedding",
-            "txtfusion", "context_refiner", "txt_attn", "txt_mlp", "txt_mod",
-            "text_proj", "txt_proj", "cond_proj", "y_embedder", "vector_in",
-            "add_q_proj", "add_k_proj", "add_v_proj", "to_add_out",
+            "context_refiner", "txt_attn", "text_proj", "txt_proj",
+            "cond_proj", "y_embedder", "vector_in",
+            "add_q_proj", "add_k_proj", "add_v_proj",
         )
     ):
         return "dit_text_input"
+
+    if any(x in kl for x in ("txt_mlp", "txt_mod")):
+        return "dit_text_secondary"
 
     if re.search(r"(blocks|double_blocks|joint_blocks|transformer_blocks|single_blocks|layers)[._]0\b", kl):
         return "dit_block0"
@@ -234,7 +498,7 @@ def _compute_lowrank_rms(up, down, scale):
     try:
         B = up.detach().float()
         A = down.detach().float()
-        m, r = B.shape
+        m, _r = B.shape
         _, n = A.shape
         gb = B.t() @ B
         ga = A @ A.t()
@@ -275,13 +539,13 @@ def _parse_raw_lora_dict(lora_data):
     all_suffixes = [s for pair in suffix_groups for s in pair] + [".alpha", ".diff", ".dora_scale", ".lora_mid.weight"]
 
     base_keys = {}
-    for k in lora_data.keys():
-        if not isinstance(lora_data[k], torch.Tensor):
+    for k, v in lora_data.items():
+        if not isinstance(v, torch.Tensor):
             continue
         for s in all_suffixes:
             if k.endswith(s):
                 base = k[:-len(s)]
-                base_keys.setdefault(base, {})[s] = lora_data[k]
+                base_keys.setdefault(base, {})[s] = v
                 break
 
     layers = []
@@ -298,6 +562,7 @@ def _parse_raw_lora_dict(lora_data):
                     layers.append({
                         "key": base_k,
                         "role": _classify_layer_role(base_k, out_dim, in_dim),
+                        "block_idx": _extract_block_index(base_k),
                         "up": None,
                         "down": None,
                         "scale": 1.0,
@@ -340,6 +605,7 @@ def _parse_raw_lora_dict(lora_data):
         layers.append({
             "key": base_k,
             "role": _classify_layer_role(base_k, out_dim, in_dim),
+            "block_idx": _extract_block_index(base_k),
             "up": up_2d.detach(),
             "down": down_2d.detach(),
             "scale": scale,
@@ -362,8 +628,9 @@ def _extract_layers_from_patcher(patcher, prefix_hint=""):
     grouped_diff = collections.defaultdict(list)
     skipped = 0
 
-    for key, patch_list in patcher.patches.items():
-        clean_key = key[:-7] if key.endswith(".weight") else key
+    for raw_key, patch_list in patcher.patches.items():
+        key_str = raw_key[0] if isinstance(raw_key, tuple) and len(raw_key) > 0 else str(raw_key)
+        clean_key = key_str[:-7] if key_str.endswith(".weight") else key_str
         if prefix_hint and not clean_key.lower().startswith(prefix_hint):
             tagged_key = f"{prefix_hint}.{clean_key}"
         else:
@@ -374,6 +641,7 @@ def _extract_layers_from_patcher(patcher, prefix_hint=""):
                 strength_patch = float(patch[0])
                 patch_data = patch[1]
                 strength_model = float(patch[2]) if len(patch) > 2 else 1.0
+                offset = patch[3] if len(patch) > 3 else None
                 strength = strength_patch * strength_model
                 if abs(strength) < 1e-8:
                     continue
@@ -392,12 +660,21 @@ def _extract_layers_from_patcher(patcher, prefix_hint=""):
                     skipped += 1
                     continue
 
+                off_tag = (
+                    (int(offset[0]), int(offset[1]), int(offset[2]))
+                    if isinstance(offset, tuple) and len(offset) == 3
+                    else None
+                )
+                if off_tag is not None and off_tag[0] == 1:
+                    skipped += 1
+                    continue
+
                 if len(patch_weights) == 1 and isinstance(patch_weights[0], torch.Tensor):
                     d = patch_weights[0].detach()
                     if d.ndim == 4 and d.shape[2] == 1 and d.shape[3] == 1:
                         d = d.squeeze(-1).squeeze(-1)
                     if d.ndim == 2:
-                        grouped_diff[tagged_key].append(d.float() * strength)
+                        grouped_diff[(tagged_key, off_tag)].append(d.float() * strength)
                     else:
                         skipped += 1
                 elif len(patch_weights) >= 2:
@@ -418,14 +695,14 @@ def _extract_layers_from_patcher(patcher, prefix_hint=""):
                         scale = (a_float / max(1, rank)) * strength
                     else:
                         scale = strength
-                    grouped_lowrank[tagged_key].append((up_2d.detach(), down_2d.detach(), scale))
+                    grouped_lowrank[(tagged_key, off_tag)].append((up_2d.detach(), down_2d.detach(), scale))
                 else:
                     skipped += 1
             except Exception:
                 skipped += 1
 
     layers = []
-    for key, items in grouped_lowrank.items():
+    for (key, _off_tag), items in grouped_lowrank.items():
         try:
             by_shape = collections.defaultdict(list)
             for up_2d, down_2d, sc in items:
@@ -443,6 +720,7 @@ def _extract_layers_from_patcher(patcher, prefix_hint=""):
                 layers.append({
                     "key": key,
                     "role": _classify_layer_role(key, out_dim, in_dim),
+                    "block_idx": _extract_block_index(key),
                     "up": up_c,
                     "down": down_c,
                     "scale": sc,
@@ -455,7 +733,7 @@ def _extract_layers_from_patcher(patcher, prefix_hint=""):
         except Exception:
             skipped += 1
 
-    for key, diffs in grouped_diff.items():
+    for (key, _off_tag), diffs in grouped_diff.items():
         try:
             d_sum = sum(diffs)
             out_dim, in_dim = d_sum.shape
@@ -465,6 +743,7 @@ def _extract_layers_from_patcher(patcher, prefix_hint=""):
             layers.append({
                 "key": key,
                 "role": _classify_layer_role(key, out_dim, in_dim),
+                "block_idx": _extract_block_index(key),
                 "up": None,
                 "down": None,
                 "scale": 1.0,
@@ -481,7 +760,7 @@ def _extract_layers_from_patcher(patcher, prefix_hint=""):
 
 
 # ---------------------------------------------------------------------------
-# CLIP / Tokenizer introspection & caching
+# CLIP / Tokenizer Introspection, Exact Span Isolation & Disk Caching
 # ---------------------------------------------------------------------------
 
 def _discover_clip_components(clip):
@@ -603,47 +882,6 @@ def _is_clean_word(text):
     return True
 
 
-def _extract_clean_vocab_words(tokenizers, max_words=1500, exclude_set=None):
-    """Pull clean whole-word English vocabulary candidates from the active tokenizer."""
-    exclude = {w.lower() for w in (exclude_set or set())}
-    if not tokenizers:
-        return []
-
-    best_tinfo = max(tokenizers.values(), key=lambda x: x["vocab_size"])
-    hf_tok = best_tinfo["hf_tok"]
-    if not hasattr(hf_tok, "get_vocab"):
-        return []
-
-    try:
-        vocab = hf_tok.get_vocab()
-    except Exception:
-        return []
-
-    word_re = re.compile(r"^[A-Za-z]{3,16}$")
-    candidates = []
-    seen = set()
-
-    sorted_items = sorted(vocab.items(), key=lambda kv: kv[1])
-    for raw_tok, _tid in sorted_items:
-        if not isinstance(raw_tok, str):
-            continue
-        is_whole = raw_tok.endswith("</w>") or raw_tok.startswith("Ġ") or raw_tok.startswith("▁")
-        clean = raw_tok.replace("</w>", "").replace("Ġ", "").replace("▁", "").strip()
-        if not is_whole and len(clean) < 5:
-            continue
-        if not word_re.match(clean):
-            continue
-        low = clean.lower()
-        if low in STOP_WORDS or low in exclude or low in seen:
-            continue
-        seen.add(low)
-        candidates.append(low)
-        if len(candidates) >= max_words:
-            break
-
-    return candidates
-
-
 def _encode_clip_single(clip, text):
     """Encode a single text string through ComfyUI CLIP, returning (cond, pooled, tokens)."""
     tokens = clip.tokenize(text)
@@ -672,7 +910,7 @@ def _extract_token_id_list(tokens_dict, target_seq_len):
 
 
 def _strip_trailing_pads(ids):
-    """Trim repeated trailing pad/EOS tokens (e.g., CLIP 77-token padding)."""
+    """Trim repeated trailing pad/EOS tokens (e.g., CLIP 77-token or T5 256-token padding)."""
     n = len(ids)
     if n <= 2:
         return ids
@@ -685,29 +923,29 @@ def _strip_trailing_pads(ids):
     return ids
 
 
-def _extract_concept_vector(cond, tokens, ref_ids):
-    """Isolate concept tokens by stripping both common prefix and common suffix (handles left-trimmed chat templates & CLIP pad)."""
+def _extract_concept_vector(cond, tokens, empty_ids, empty_seq=None):
+    """
+    Isolate exact concept token representations from CLIP / T5 / Qwen / Gemma hidden states.
+    Returns (vec_1d_cpu, (start_idx, end_idx, seq_len)).
+    """
     if cond.ndim == 3:
-        seq = cond[0]
+        seq = cond[0].detach().float().cpu()
     elif cond.ndim == 2:
-        seq = cond
+        seq = cond.detach().float().cpu()
     else:
-        return cond.reshape(-1).float().cpu()
+        flat = cond.reshape(-1).detach().float().cpu()
+        return flat, (0, 1, 1)
 
     seq_len = seq.shape[0]
     ids = _extract_token_id_list(tokens, seq_len)
 
-    start_idx = 0
-    end_idx = seq_len
-
-    if ids is not None and len(ids) >= seq_len:
-        # ComfyUI LLM encoders (Qwen/Lumina2) may drop leading system-prompt tokens from cond
-        left_trim = len(ids) - seq_len
+    s, e, n_tok = 0, seq_len, seq_len
+    ids_clean = None
+    if ids is not None and len(ids) > 0:
         ids_clean = _strip_trailing_pads(ids)
         active_end = len(ids_clean)
-
-        if ref_ids is not None:
-            ref_clean = _strip_trailing_pads(ref_ids)
+        if empty_ids is not None and len(empty_ids) > 0:
+            ref_clean = _strip_trailing_pads(empty_ids)
             s = 0
             lim_p = min(active_end, len(ref_clean))
             while s < lim_p and ids_clean[s] == ref_clean[s]:
@@ -722,31 +960,79 @@ def _extract_concept_vector(cond, tokens, ref_ids):
             if e <= s:
                 s = max(0, min(s, active_end - 1))
                 e = min(active_end, s + 1)
-
-            adj_s = s - left_trim
-            adj_e = e - left_trim
-            if 0 <= adj_s < adj_e <= seq_len:
-                start_idx, end_idx = adj_s, adj_e
-            elif left_trim == 0:
-                start_idx = max(0, min(s, seq_len - 1))
-                end_idx = max(start_idx + 1, min(e, seq_len))
         else:
-            adj_s = max(0, (1 if active_end > 2 else 0) - left_trim)
-            adj_e = min(seq_len, max(adj_s + 1, active_end - left_trim))
-            start_idx, end_idx = adj_s, adj_e
+            s = 1 if active_end > 2 else 0
+            e = active_end
+        n_tok = max(1, e - s)
+
+    start_idx, end_idx = 0, seq_len
+
+    if ids is not None and (seq_len == len(ids) or (ids_clean is not None and seq_len == len(ids_clean))):
+        start_idx, end_idx = s, e
+    elif empty_seq is not None and empty_seq.ndim == 2 and empty_seq.shape[1] == seq.shape[1]:
+        cmp_len = min(seq_len, empty_seq.shape[0])
+        div_idx = None
+        for i in range(cmp_len):
+            diff_norm = float(torch.linalg.norm(seq[i] - empty_seq[i]).item())
+            base_norm = float(torch.linalg.norm(empty_seq[i]).item()) + 1e-6
+            if diff_norm > 1e-3 * base_norm:
+                div_idx = i
+                break
+
+        if div_idx is not None:
+            start_idx = div_idx
+            end_idx = min(seq_len, div_idx + n_tok)
+        elif seq_len > empty_seq.shape[0]:
+            start_idx = empty_seq.shape[0]
+            end_idx = min(seq_len, start_idx + n_tok)
+        else:
+            left_trim = max(0, (len(ids) if ids is not None else seq_len) - seq_len)
+            start_idx = max(0, s - left_trim)
+            end_idx = max(start_idx + 1, min(seq_len, e - left_trim))
+    elif ids is not None and len(ids) > seq_len:
+        left_trim = len(ids) - seq_len
+        start_idx = max(0, s - left_trim)
+        end_idx = max(start_idx + 1, min(seq_len, e - left_trim))
 
     start_idx = max(0, min(start_idx, seq_len - 1))
     end_idx = max(start_idx + 1, min(end_idx, seq_len))
 
-    vec = seq[start_idx:end_idx].float().mean(dim=0)
-    return vec.detach().cpu()
+    vec = seq[start_idx:end_idx].mean(dim=0)
+    return vec, (start_idx, end_idx, seq_len)
 
 
-def _compute_clip_fingerprint(clip, tokenizers, cond_dim, pooled_dim, probe_mode):
-    """Build a deterministic cache fingerprint for the current CLIP encoder + probe bank."""
+def _assemble_concept_bank(probe_mode):
+    """Build deduplicated (concepts, categories) lists from visual concept banks."""
+    concepts = []
+    categories = []
+    seen = set()
+
+    for cat, items in CORE_CONCEPTS.items():
+        for item in items:
+            low = item.lower()
+            if low not in seen:
+                seen.add(low)
+                concepts.append(item)
+                categories.append(cat)
+
+    if probe_mode.startswith("deep"):
+        for cat, items in EXTENDED_VISUAL_CONCEPTS.items():
+            for item in items:
+                low = item.lower()
+                if low not in seen:
+                    seen.add(low)
+                    concepts.append(item)
+                    categories.append(cat)
+
+    return concepts, categories
+
+
+def _compute_clip_fingerprint(clip, tokenizers, cond_dim, pooled_dim, probe_mode, concepts):
+    """Build a deterministic cache fingerprint covering encoder identity and exact concept list."""
     csm_name = type(getattr(clip, "cond_stage_model", None)).__name__
     tok_name = type(getattr(clip, "tokenizer", None)).__name__
     tok_sig = sorted((k, v["vocab_size"]) for k, v in tokenizers.items())
+    bank_hash = hashlib.sha256("\n".join(concepts).encode("utf-8")).hexdigest()[:12]
     sig_str = json.dumps({
         "ver": CACHE_VERSION,
         "csm": csm_name,
@@ -755,24 +1041,26 @@ def _compute_clip_fingerprint(clip, tokenizers, cond_dim, pooled_dim, probe_mode
         "cond_dim": int(cond_dim),
         "pooled_dim": int(pooled_dim) if pooled_dim else 0,
         "mode": probe_mode,
+        "bank": bank_hash,
     }, sort_keys=True)
     return hashlib.sha256(sig_str.encode("utf-8")).hexdigest()[:16]
 
 
 def _build_or_load_probe_bank(clip, tokenizers, probe_mode, use_disk_cache):
-    """Return cached or freshly encoded probe bank (concepts, categories, cond_mat, pooled_mat)."""
-    template_prefix = "a photo of "
-    prefix_cond, prefix_pooled, prefix_tokens = _encode_clip_single(clip, template_prefix)
-    empty_cond, _, empty_tokens = _encode_clip_single(clip, "")
-    cond_dim = prefix_cond.shape[-1]
-    pooled_dim = prefix_pooled.shape[-1] if isinstance(prefix_pooled, torch.Tensor) else 0
+    """Return cached or freshly encoded probe bank (bare concepts, no photography template bias)."""
+    empty_cond, empty_pooled, empty_tokens = _encode_clip_single(clip, "")
+    cond_dim = int(empty_cond.shape[-1])
+    pooled_dim = int(empty_pooled.shape[-1]) if isinstance(empty_pooled, torch.Tensor) else 0
 
-    prefix_seq_len = prefix_cond.shape[1] if prefix_cond.ndim == 3 else prefix_cond.shape[0]
-    empty_seq_len = empty_cond.shape[1] if empty_cond.ndim == 3 else empty_cond.shape[0]
-    prefix_ids = _extract_token_id_list(prefix_tokens, prefix_seq_len)
-    empty_ids = _extract_token_id_list(empty_tokens, empty_seq_len)
+    empty_seq = empty_cond[0].detach().float().cpu() if empty_cond.ndim == 3 else empty_cond.detach().float().cpu()
+    empty_ids = _extract_token_id_list(empty_tokens, empty_seq.shape[0])
 
-    fp = _compute_clip_fingerprint(clip, tokenizers, cond_dim, pooled_dim, probe_mode)
+    sample_word = "watercolor"
+    sc, _, stoks = _encode_clip_single(clip, sample_word)
+    _, sample_span = _extract_concept_vector(sc, stoks, empty_ids, empty_seq=empty_seq)
+
+    concepts, categories = _assemble_concept_bank(probe_mode)
+    fp = _compute_clip_fingerprint(clip, tokenizers, cond_dim, pooled_dim, probe_mode, concepts)
     meta_path = os.path.join(CACHE_DIR, f"probe_{fp}.json")
     tensor_path = os.path.join(CACHE_DIR, f"probe_{fp}.safetensors")
 
@@ -791,42 +1079,24 @@ def _build_or_load_probe_bank(clip, tokenizers, probe_mode, use_disk_cache):
                     "pooled": pooled_mat,
                     "cond_dim": cond_dim,
                     "pooled_dim": pooled_dim,
-                    "prefix_ids": prefix_ids,
                     "empty_ids": empty_ids,
-                    "template_prefix": template_prefix,
+                    "empty_seq": empty_seq,
+                    "sample_span": (sample_word, sample_span),
                     "cache_hit": True,
                 }
         except Exception:
             pass
-
-    concepts = []
-    categories = []
-    seen = set()
-    for cat, items in CURATED_CONCEPTS.items():
-        for item in items:
-            low = item.lower()
-            if low not in seen:
-                seen.add(low)
-                concepts.append(item)
-                categories.append(cat)
-
-    if probe_mode.startswith("deep"):
-        extra_words = _extract_clean_vocab_words(tokenizers, max_words=1500, exclude_set=seen)
-        for w in extra_words:
-            concepts.append(w)
-            categories.append("vocab")
 
     total = len(concepts)
     pbar = comfy.utils.ProgressBar(total)
     cond_vecs = []
     pooled_vecs = []
 
-    print(f"[Trolljump Token Probe] Building probe cache {CACHE_VERSION} ({total} items) for CLIP cond_dim={cond_dim}...")
+    print(f"[Trolljump Token Probe] Building probe cache {CACHE_VERSION} ({total} visual concepts, cond_dim={cond_dim})...")
     with torch.no_grad():
         for concept in concepts:
-            text = f"{template_prefix}{concept}"
-            c, p, toks = _encode_clip_single(clip, text)
-            vec = _extract_concept_vector(c, toks, prefix_ids)
+            c, p, toks = _encode_clip_single(clip, concept)
+            vec, _ = _extract_concept_vector(c, toks, empty_ids, empty_seq=empty_seq)
             cond_vecs.append(vec)
             if isinstance(p, torch.Tensor):
                 pooled_vecs.append(p.reshape(-1).float().detach().cpu())
@@ -854,15 +1124,15 @@ def _build_or_load_probe_bank(clip, tokenizers, probe_mode, use_disk_cache):
         "pooled": pooled_mat,
         "cond_dim": cond_dim,
         "pooled_dim": pooled_dim,
-        "prefix_ids": prefix_ids,
         "empty_ids": empty_ids,
-        "template_prefix": template_prefix,
+        "empty_seq": empty_seq,
+        "sample_span": (sample_word, sample_span),
         "cache_hit": False,
     }
 
 
 # ---------------------------------------------------------------------------
-# DiT text projector auto-detection & safe float32 evaluation
+# DiT Text Projector Auto-Detection & Safe Float32 Execution
 # ---------------------------------------------------------------------------
 
 def _get_nested_attr(obj, path):
@@ -922,7 +1192,6 @@ def _eval_module_fp32(mod, x_dev):
 
     cls_name = type(mod).__name__.lower()
 
-    # Linear layers (covers nn.Linear and comfy.ops Linear/FP8Linear)
     if isinstance(mod, nn.Linear) or (
         "linear" in cls_name and hasattr(mod, "weight") and isinstance(mod.weight, torch.Tensor) and mod.weight.ndim == 2
     ):
@@ -931,7 +1200,6 @@ def _eval_module_fp32(mod, x_dev):
         b = _to_fp32_tensor(getattr(mod, "bias", None), x_dev.device)
         return F.linear(x_dev, w, b)
 
-    # RMSNorm (Lumina2 / ZIT / Qwen / Flux / Krea2)
     if "rmsnorm" in cls_name:
         eps = float(getattr(mod, "eps", getattr(mod, "variance_epsilon", 1e-6)))
         rms = torch.rsqrt(x_dev.pow(2).mean(dim=-1, keepdim=True) + eps)
@@ -942,7 +1210,6 @@ def _eval_module_fp32(mod, x_dev):
             out = out * w
         return out
 
-    # LayerNorm
     if isinstance(mod, nn.LayerNorm) or "layernorm" in cls_name:
         eps = float(getattr(mod, "eps", 1e-5))
         norm_shape = tuple(getattr(mod, "normalized_shape", (x_dev.shape[-1],)))
@@ -950,20 +1217,17 @@ def _eval_module_fp32(mod, x_dev):
         b = _to_fp32_tensor(getattr(mod, "bias", None), x_dev.device)
         return F.layer_norm(x_dev, norm_shape, w, b, eps)
 
-    # Activations & Dropout
     if isinstance(mod, nn.Dropout):
         return x_dev
     if isinstance(mod, (nn.SiLU, nn.GELU, nn.ReLU, nn.Tanh, nn.Identity, nn.Mish)):
         return mod(x_dev)
 
-    # FLUX / SD3 MLPEmbedder pattern (in_layer -> silu -> out_layer)
     if hasattr(mod, "in_layer") and hasattr(mod, "out_layer"):
         h = _eval_module_fp32(mod.in_layer, x_dev)
         act = getattr(mod, "silu", F.silu)
         h = act(h)
         return _eval_module_fp32(mod.out_layer, h)
 
-    # Fallback: direct forward pass using module's native device & dtype
     params = list(mod.parameters())
     if params:
         ref = params[0]
@@ -1102,84 +1366,210 @@ def _find_and_project_via_model(model, X_cpu, target_dims, compute_device):
 
 
 # ---------------------------------------------------------------------------
-# Fast Gram-matrix subspace probing math (single-slice & multi-layer slice)
+# Multi-Algorithm Subspace Probing Math (Spectral SVD, ZCA Whitening, Consensus)
 # ---------------------------------------------------------------------------
 
-def _score_single_layer(layer, X_dev, X_norm, X_cent, X_cent_norm):
-    """Compute (raw_gain, contrastive_gain) vectors [N] for one LoRA layer."""
+def _fit_soft_zca_whitener(X_cpu, device):
+    """
+    Fit regularized ZCA shrinkage whitening on centered concept matrix X_c = X - mu,
+    re-anchored to mu so sign polarity is preserved while LLM hubness axes are compressed.
+    """
+    N, D = X_cpu.shape
+    if N < 10:
+        return X_cpu, None
+
+    with torch.no_grad():
+        X_dev = X_cpu.to(device=device, dtype=torch.float32)
+        mu = X_dev.mean(dim=0, keepdim=True)
+        Xc = X_dev - mu
+        orig_frob = float(torch.linalg.norm(Xc).item())
+        if orig_frob <= 1e-8:
+            return X_cpu, None
+
+        try:
+            U, S, Vh = torch.linalg.svd(Xc, full_matrices=False)
+        except Exception:
+            U, S, Vh = torch.linalg.svd(Xc.cpu(), full_matrices=False)
+            U, S, Vh = U.to(device), S.to(device), Vh.to(device)
+
+        S_sq = S.pow(2)
+        s0_sq = float(S_sq[0].item())
+        if s0_sq <= 1e-10:
+            return X_cpu, None
+
+        active_modes = min(len(S_sq), 64)
+        lam = max(float(torch.median(S_sq[:active_modes]).item()), 1e-4 * s0_sq)
+
+        S_new = S / torch.sqrt(S_sq + lam)
+        new_frob = float(torch.linalg.norm(S_new).item())
+        norm_scale = orig_frob / max(new_frob, 1e-8)
+
+        Xc_white = (U * (S_new * norm_scale).unsqueeze(0)) @ Vh
+        X_white = (mu + Xc_white).detach().cpu()
+
+        valid_mask = S > (1e-5 * float(S[0].item()))
+        mode_mult = torch.where(valid_mask, (S_new / (S + 1e-8)) * norm_scale, torch.zeros_like(S))
+        perp_mult = max(0.25, min(2.0, (1.0 / math.sqrt(lam)) * norm_scale))
+
+        whitener = {
+            "mu": mu.detach().cpu(),
+            "Vh": Vh.detach().cpu(),
+            "mode_mult": mode_mult.detach().cpu(),
+            "perp_mult": float(perp_mult),
+        }
+        return X_white, whitener
+
+
+def _apply_soft_zca_whitener(vec_2d_cpu, whitener):
+    """Apply pre-fitted ZCA shrinkage whitening to an unseen [M, D] tensor."""
+    if whitener is None:
+        return vec_2d_cpu
+    with torch.no_grad():
+        mu = whitener["mu"]
+        Vh = whitener["Vh"]
+        mode_mult = whitener["mode_mult"]
+        perp_mult = whitener["perp_mult"]
+
+        vc = vec_2d_cpu.float() - mu
+        coeffs = vc @ Vh.t()
+        v_perp = vc - coeffs @ Vh
+        vc_white = (coeffs * mode_mult.unsqueeze(0)) @ Vh + perp_mult * v_perp
+        return mu + vc_white
+
+
+def _build_spectral_operator(layer, device, energy_frac=0.75, max_modes=4):
+    """
+    Extract exact top-k right singular modes W_eff = Sigma_k V_k^T (shape [k, in_dim])
+    of a LoRA layer without materializing full delta_W. Discards noisy rank tail.
+    """
+    with torch.no_grad():
+        if layer["diff"] is not None:
+            W = layer["diff"].to(device=device, dtype=torch.float32)
+            q = min(max_modes + 4, min(W.shape[0], W.shape[1]))
+            if q <= 0:
+                return None
+            try:
+                _, S, V = torch.svd_lowrank(W, q=q, niter=2)
+                Vh = V.t()
+            except Exception:
+                _, S, Vh = torch.linalg.svd(W.cpu(), full_matrices=False)
+                S, Vh = S.to(device), Vh.to(device)
+        else:
+            B = layer["up"].to(device=device, dtype=torch.float32) * float(layer["scale"])
+            A = layer["down"].to(device=device, dtype=torch.float32)
+            G_B = B.t() @ B
+            evals, evecs = torch.linalg.eigh(G_B)
+            evals = evals.clamp_min(0.0)
+            M = (torch.sqrt(evals).unsqueeze(1) * evecs.t()) @ A
+            try:
+                _, S, Vh = torch.linalg.svd(M, full_matrices=False)
+            except Exception:
+                _, S, Vh = torch.linalg.svd(M.cpu(), full_matrices=False)
+                S, Vh = S.to(device), Vh.to(device)
+
+        if S.numel() == 0 or float(S[0].item()) <= 1e-10:
+            return None
+
+        S_sq = S.pow(2)
+        total_e = float(S_sq.sum().item())
+        if total_e <= 1e-12:
+            return None
+
+        cum_e = torch.cumsum(S_sq, dim=0) / total_e
+        k = int(torch.searchsorted(cum_e, torch.tensor(energy_frac, device=S.device)).item()) + 1
+        k = max(1, min(k, max_modes, int(S.numel())))
+        W_eff = (S[:k].unsqueeze(1) * Vh[:k]).detach().cpu()
+        return W_eff
+
+
+def _score_layer_gain(layer, X_dev, X_norm, spectral_op_dev=None):
+    """Compute exact unit-normalized activation gain ||Op(x)||_2 / ||x||_2 for one layer."""
     eps = 1e-8
+    if spectral_op_dev is not None:
+        y = X_dev @ spectral_op_dev.t()
+        return torch.linalg.norm(y, dim=-1) / (X_norm + eps)
+
     if layer["diff"] is not None:
         W = layer["diff"].to(device=X_dev.device, dtype=torch.float32)
-        y_raw = X_dev @ W.t()
-        raw_gain = torch.linalg.norm(y_raw, dim=-1) / (X_norm + eps)
-        y_cent = X_cent @ W.t()
-        cent_gain = torch.linalg.norm(y_cent, dim=-1) / (X_cent_norm + eps)
-        return raw_gain, cent_gain
+        y = X_dev @ W.t()
+        return torch.linalg.norm(y, dim=-1) / (X_norm + eps)
 
     B = layer["up"].to(device=X_dev.device, dtype=torch.float32) * float(layer["scale"])
     A = layer["down"].to(device=X_dev.device, dtype=torch.float32)
-
     G_B = B.t() @ B
 
-    Z_raw = X_dev @ A.t()
-    sq_raw = torch.sum((Z_raw @ G_B) * Z_raw, dim=-1).clamp_min(0.0)
-    raw_gain = torch.sqrt(sq_raw) / (X_norm + eps)
-
-    Z_cent = X_cent @ A.t()
-    sq_cent = torch.sum((Z_cent @ G_B) * Z_cent, dim=-1).clamp_min(0.0)
-    cent_gain = torch.sqrt(sq_cent) / (X_cent_norm + eps)
-
-    return raw_gain, cent_gain
+    Z = X_dev @ A.t()
+    sq = torch.sum((Z @ G_B) * Z, dim=-1).clamp_min(0.0)
+    return torch.sqrt(sq) / (X_norm + eps)
 
 
-def _probe_subspace(layers, X_cpu, device, chunk_size=4096):
-    """Aggregate contrastive Z-scores and raw activation gains across matching layers for [N, d]."""
+def _compile_spectral_ops(layers, device, use_spectral):
+    """Precompile top-k SVD operators once across all layers when spectral mode is active."""
+    if not use_spectral:
+        return [None] * len(layers)
+    return [_build_spectral_operator(l, device) for l in layers]
+
+
+def _probe_subspace(layers, X_cpu, device, method="consensus_spectral", spectral_ops=None, chunk_size=4096):
+    """
+    Aggregate sign-preserving Z-scores, Lift, and Cross-Layer Agreement (%) across layers for [N, d].
+    Supports: consensus_spectral, whitened_zca, spectral_svd, raw_gain.
+    """
     if not layers or X_cpu is None or X_cpu.shape[0] == 0:
         return None
 
-    N = X_cpu.shape[0]
-    mu_cpu = X_cpu.mean(dim=0, keepdim=True)
-    X_cent_cpu = X_cpu - mu_cpu
+    use_spectral = method in ("spectral_svd", "consensus_spectral")
+    use_consensus = method == "consensus_spectral"
+    use_whitening = method == "whitened_zca"
 
+    if spectral_ops is None:
+        spectral_ops = _compile_spectral_ops(layers, device, use_spectral)
+
+    whitener = None
+    X_work = X_cpu
+    if use_whitening:
+        X_work, whitener = _fit_soft_zca_whitener(X_cpu, device)
+
+    N = X_work.shape[0]
     total_weight = 0.0
     agg_z = torch.zeros(N, dtype=torch.float64)
     agg_raw = torch.zeros(N, dtype=torch.float64)
     agg_lift = torch.zeros(N, dtype=torch.float64)
-    baseline_raw_weighted = 0.0
+    agg_agree = torch.zeros(N, dtype=torch.float64)
+    mean_raw_weighted = 0.0
 
-    mu_dev = mu_cpu.to(device=device, dtype=torch.float32)
-    mu_norm = torch.linalg.norm(mu_dev, dim=-1).clamp_min(1e-8)
+    b_indices = [l["block_idx"] for l in layers if l.get("block_idx") is not None]
+    min_block = min(b_indices) if b_indices else None
 
     with torch.no_grad():
-        for layer in layers:
-            w = ROLE_WEIGHTS.get(layer["role"], 0.5) * max(layer["rms"], 1e-6)
+        for layer, spec_op_cpu in zip(layers, spectral_ops):
+            w = _layer_effective_weight(layer, min_block)
+            spec_op_dev = spec_op_cpu.to(device=device, dtype=torch.float32) if spec_op_cpu is not None else None
 
             raw_parts = []
-            cent_parts = []
             for start in range(0, N, chunk_size):
                 end = min(N, start + chunk_size)
-                xb = X_cpu[start:end].to(device=device, dtype=torch.float32)
-                xc = X_cent_cpu[start:end].to(device=device, dtype=torch.float32)
+                xb = X_work[start:end].to(device=device, dtype=torch.float32)
                 xn = torch.linalg.norm(xb, dim=-1).clamp_min(1e-8)
-                xcn = torch.linalg.norm(xc, dim=-1).clamp_min(1e-8)
-                rg, cg = _score_single_layer(layer, xb, xn, xc, xcn)
+                rg = _score_layer_gain(layer, xb, xn, spectral_op_dev=spec_op_dev)
                 raw_parts.append(rg.cpu().double())
-                cent_parts.append(cg.cpu().double())
 
             raw_vec = torch.cat(raw_parts, dim=0)
-            cent_vec = torch.cat(cent_parts, dim=0)
+            layer_mean = float(raw_vec.mean().item())
+            layer_std = float(raw_vec.std().item())
+            if layer_mean <= 1e-10:
+                continue
 
-            base_rg, _ = _score_single_layer(layer, mu_dev, mu_norm, mu_dev, mu_norm)
-            base_val = max(float(base_rg[0].item()), 1e-8)
+            z_vec = (raw_vec - layer_mean) / max(layer_std, 1e-10)
+            lift_vec = raw_vec / max(layer_mean, 1e-10)
 
-            mean_c = cent_vec.mean()
-            std_c = cent_vec.std().clamp_min(1e-8)
-            z_vec = (cent_vec - mean_c) / std_c
+            z_vote = 2.5 * torch.tanh(z_vec / 2.5) if use_consensus else z_vec
 
-            agg_z += z_vec * w
+            agg_z += z_vote * w
             agg_raw += raw_vec * w
-            agg_lift += (raw_vec / base_val) * w
-            baseline_raw_weighted += base_val * w
+            agg_lift += lift_vec * w
+            agg_agree += (z_vec > 0.25).double() * w
+            mean_raw_weighted += layer_mean * w
             total_weight += w
 
     if total_weight <= 0:
@@ -1188,82 +1578,123 @@ def _probe_subspace(layers, X_cpu, device, chunk_size=4096):
     agg_z /= total_weight
     agg_raw /= total_weight
     agg_lift /= total_weight
-    baseline_raw = baseline_raw_weighted / total_weight
+    agree_pct = 100.0 * (agg_agree / total_weight)
+    baseline_raw = mean_raw_weighted / total_weight
 
     final_z = (agg_z - agg_z.mean()) / agg_z.std().clamp_min(1e-8)
+    raw_std = float(agg_raw.std().item())
+    selectivity_cv = 100.0 * raw_std / max(baseline_raw, 1e-8)
 
     return {
         "z_scores": final_z,
         "raw_scores": agg_raw,
         "lifts": agg_lift,
+        "agree_pct": agree_pct,
         "baseline_raw": baseline_raw,
-        "raw_std": float(agg_raw.std().item()),
-        "mu_cpu": mu_cpu,
+        "raw_std": raw_std,
+        "selectivity_cv": selectivity_cv,
+        "whitener": whitener,
+        "spectral_ops": spectral_ops,
     }
 
 
-def _probe_subspace_multislice(layers, X_slices_cpu, device, chunk_size=4096):
-    """Probe [N, K, d] embeddings, centering each LLM layer slice independently before aggregation."""
+def _probe_subspace_multislice(layers, X_slices_cpu, device, method="consensus_spectral", chunk_size=4096):
+    """Probe [N, K, d] multi-layer LLM embeddings with robust cross-slice aggregation."""
     if not layers or X_slices_cpu is None or X_slices_cpu.shape[0] == 0:
         return None
 
+    use_spectral = method in ("spectral_svd", "consensus_spectral")
+    use_consensus = method == "consensus_spectral"
+    spectral_ops = _compile_spectral_ops(layers, device, use_spectral)
+
     K = X_slices_cpu.shape[1]
     if K == 1:
-        out = _probe_subspace(layers, X_slices_cpu[:, 0, :], device, chunk_size=chunk_size)
-        if out is not None:
-            out["mu_slices"] = out["mu_cpu"]  # [1, d]
-        return out
+        res = _probe_subspace(
+            layers, X_slices_cpu[:, 0, :], device,
+            method=method, spectral_ops=spectral_ops, chunk_size=chunk_size
+        )
+        if res is not None:
+            res["whiteners"] = [res["whitener"]]
+            res["method"] = method
+        return res
 
-    z_list, raw_list, lift_list, base_list, mu_list = [], [], [], [], []
+    z_list, raw_list, lift_list, agree_list, base_list, whiteners = [], [], [], [], [], []
     for k in range(K):
-        res_k = _probe_subspace(layers, X_slices_cpu[:, k, :], device, chunk_size=chunk_size)
+        res_k = _probe_subspace(
+            layers, X_slices_cpu[:, k, :], device,
+            method=method, spectral_ops=spectral_ops, chunk_size=chunk_size
+        )
         if res_k is None:
+            whiteners.append(None)
             continue
         z_list.append(res_k["z_scores"])
         raw_list.append(res_k["raw_scores"])
         lift_list.append(res_k["lifts"])
+        agree_list.append(res_k["agree_pct"])
         base_list.append(res_k["baseline_raw"])
-        mu_list.append(res_k["mu_cpu"].squeeze(0))
+        whiteners.append(res_k["whitener"])
 
     if not z_list:
         return None
 
-    z_mean = sum(z_list) / len(z_list)
-    final_z = (z_mean - z_mean.mean()) / z_mean.std().clamp_min(1e-8)
+    z_mat = torch.stack(z_list, dim=0)
+    if use_consensus and z_mat.shape[0] >= 4:
+        z_sorted, _ = torch.sort(z_mat, dim=0)
+        z_trim = z_sorted[1:-1].mean(dim=0)
+        z_med = torch.median(z_mat, dim=0).values
+        z_comb = 0.5 * z_trim + 0.5 * z_med
+    else:
+        z_comb = z_mat.mean(dim=0)
+
+    final_z = (z_comb - z_comb.mean()) / z_comb.std().clamp_min(1e-8)
     raw_mean = sum(raw_list) / len(raw_list)
     lift_mean = sum(lift_list) / len(lift_list)
+    agree_mean = sum(agree_list) / len(agree_list)
     baseline_mean = sum(base_list) / len(base_list)
+    raw_std = float(raw_mean.std().item())
+    selectivity_cv = 100.0 * raw_std / max(baseline_mean, 1e-8)
 
     return {
         "z_scores": final_z,
         "raw_scores": raw_mean,
         "lifts": lift_mean,
+        "agree_pct": agree_mean,
         "baseline_raw": baseline_mean,
-        "raw_std": float(raw_mean.std().item()),
-        "mu_slices": torch.stack(mu_list, dim=0),
+        "raw_std": raw_std,
+        "selectivity_cv": selectivity_cv,
+        "whiteners": whiteners,
+        "spectral_ops": spectral_ops,
+        "method": method,
     }
 
 
-def _probe_single_slices_against_baseline(layers, vec_slices_cpu, mu_slices, baseline_raw, ref_raw_scores, device):
-    """Measure actual activation lift and Z-score of a [1, K, d] prompt representation."""
-    if not layers or vec_slices_cpu is None:
+def _probe_single_slices(layers, vec_slices_cpu, probe_out, device):
+    """Evaluate a [1, K, d] prompt or candidate vector using the exact same whitener & spectral operator."""
+    if not layers or vec_slices_cpu is None or probe_out is None:
         return None, None
+
     K = vec_slices_cpu.shape[1]
+    whiteners = probe_out.get("whiteners") or [None] * K
+    spectral_ops = probe_out.get("spectral_ops") or [None] * len(layers)
     slice_raws = []
+
+    b_indices = [l["block_idx"] for l in layers if l.get("block_idx") is not None]
+    min_block = min(b_indices) if b_indices else None
 
     with torch.no_grad():
         for k in range(K):
-            x = vec_slices_cpu[:, k, :].to(device=device, dtype=torch.float32)
-            mu_k = mu_slices[k:k + 1].to(device=device, dtype=torch.float32)
-            xc = x - mu_k
+            x_cpu = vec_slices_cpu[:, k, :]
+            if k < len(whiteners) and whiteners[k] is not None:
+                x_cpu = _apply_soft_zca_whitener(x_cpu, whiteners[k])
+            x = x_cpu.to(device=device, dtype=torch.float32)
             xn = torch.linalg.norm(x, dim=-1).clamp_min(1e-8)
-            xcn = torch.linalg.norm(xc, dim=-1).clamp_min(1e-8)
 
             total_w = 0.0
             raw_sum = 0.0
-            for layer in layers:
-                w = ROLE_WEIGHTS.get(layer["role"], 0.5) * max(layer["rms"], 1e-6)
-                rg, _ = _score_single_layer(layer, x, xn, xc, xcn)
+            for layer, spec_op_cpu in zip(layers, spectral_ops):
+                w = _layer_effective_weight(layer, min_block)
+                spec_op_dev = spec_op_cpu.to(device=device, dtype=torch.float32) if spec_op_cpu is not None else None
+                rg = _score_layer_gain(layer, x, xn, spectral_op_dev=spec_op_dev)
                 raw_sum += float(rg[0].item()) * w
                 total_w += w
             if total_w > 0:
@@ -1273,9 +1704,9 @@ def _probe_single_slices_against_baseline(layers, vec_slices_cpu, mu_slices, bas
         return None, None
 
     prompt_raw = sum(slice_raws) / len(slice_raws)
-    lift = prompt_raw / max(baseline_raw, 1e-8)
-    ref_mean = float(ref_raw_scores.mean().item())
-    ref_std = max(float(ref_raw_scores.std().item()), 1e-8)
+    lift = prompt_raw / max(probe_out["baseline_raw"], 1e-8)
+    ref_mean = float(probe_out["raw_scores"].mean().item())
+    ref_std = max(float(probe_out["raw_scores"].std().item()), 1e-8)
     z_val = (prompt_raw - ref_mean) / ref_std
     return lift, z_val
 
@@ -1333,50 +1764,139 @@ def _scan_direct_token_embeddings(embed_layers, tokenizers, top_k):
 
 
 # ---------------------------------------------------------------------------
-# Prompt synthesis
+# Noise Guard & Conflict-Free Prompt Synthesis
 # ---------------------------------------------------------------------------
 
-def _dedup_phrases(phrases):
-    """Deduplicate phrases, dropping shorter items fully contained in longer winners."""
-    cleaned = []
-    seen = set()
-    for p in phrases:
-        s = re.sub(r"\s+", " ", str(p).strip())
-        if not s:
-            continue
-        low = s.lower()
-        if low in seen:
-            continue
-        seen.add(low)
-        cleaned.append(s)
+def _evaluate_noise_guard(
+    guard_mode,
+    contextual_meta,
+    contextual_ranked,
+    active_ctx_layers,
+    static_winners,
+):
+    """
+    Determine whether the weight signal is clean enough for specific prompt synthesis
+    or should safely fall back to coarse domain names only (e.g., 'appearance').
+    Returns (domain_only: bool, reasons: list[str]).
+    """
+    if guard_mode == "off":
+        return False, []
 
-    final = []
-    for i, s in enumerate(cleaned):
-        low = s.lower()
-        subsumed = False
-        for j, other in enumerate(cleaned):
-            if i != j and len(other) > len(s) and re.search(rf"\b{re.escape(low)}\b", other.lower()):
-                subsumed = True
-                break
-        if not subsumed:
-            final.append(s)
-    return final
+    has_strong_static = any(item["z"] >= 3.0 and _is_clean_word(item["token"]) for item in static_winners)
+    if has_strong_static:
+        return False, []
+
+    reasons = []
+    has_direct_text = any(
+        l["role"] in ("token_embed", "text_encoder_early", "cross_attn_text", "dit_text_input")
+        for l in active_ctx_layers
+    )
+
+    if contextual_meta.get("deep_fallback", False):
+        min_b = contextual_meta.get("probed_min_block")
+        if min_b is not None and min_b >= 15:
+            reasons.append(f"very deep start block (min_block={min_b}): static text probing is near noise floor")
+        elif min_b is not None:
+            reasons.append(f"deep diffusion blocks only (from block {min_b}, basis gap across skipped layers)")
+        else:
+            reasons.append("deep diffusion blocks only (basis gap across skipped layers)")
+
+    if guard_mode == "strict" and not has_direct_text:
+        if not reasons:
+            reasons.append("no direct text-entry layers in LoRA (strict guard)")
+
+    if contextual_ranked:
+        top1_lift = contextual_ranked[0]["lift"]
+        cv = contextual_meta.get("selectivity_cv", 0.0)
+        if cv < 10.0 and top1_lift < 1.25:
+            reasons.append(f"flat text selectivity (CV={cv:.1f}%, peak Lift={top1_lift:.2f}x)")
+
+        if contextual_meta.get("probed_layers", 0) >= 4:
+            top5 = contextual_ranked[:5]
+            mean_agree = sum(x.get("agree", 100.0) for x in top5) / max(1, len(top5))
+            if mean_agree < 52.0:
+                reasons.append(f"low cross-layer consensus (top-5 agree={mean_agree:.0f}%)")
+
+    return bool(reasons), reasons
+
+
+def _synthesize_domain_only_output(prompt_source, meta_info, category_stats):
+    """Return clean coarse domain name(s) (e.g., 'appearance') without hallucinated specifics."""
+    triggers = []
+    if prompt_source == "weights_and_metadata":
+        triggers.extend(meta_info.get("trigger_phrases", [])[:2])
+
+    domains = []
+    if category_stats:
+        top1 = category_stats[0]
+        if top1["domain_score"] >= 0.25:
+            domains.append(top1["category"])
+            if len(category_stats) >= 2:
+                top2 = category_stats[1]
+                if top2["domain_score"] >= 0.50 and top2["domain_score"] >= 0.85 * top1["domain_score"]:
+                    domains.append(top2["category"])
+
+    if not domains:
+        domains = ["generic"]
+
+    if triggers:
+        return ", ".join(triggers + domains)
+    return ", ".join(domains)
+
+
+def _dedup_and_resolve_conflicts(ranked_items, max_items):
+    """
+    Keep highest-scoring items while dropping duplicates, substring redundancies,
+    and mutually exclusive contradictions (e.g. 'long hair' vs 'short hair').
+    """
+    selected = []
+    seen_lower = set()
+    used_groups = set()
+
+    for item in ranked_items:
+        phrase = re.sub(r"\s+", " ", str(item["concept"]).strip())
+        if not phrase:
+            continue
+        low = phrase.lower()
+        if low in seen_lower:
+            continue
+
+        conflict = False
+        matched_groups = []
+        for gname, members in CONFLICT_GROUPS.items():
+            if low in members:
+                if gname in used_groups:
+                    conflict = True
+                    break
+                matched_groups.append(gname)
+        if conflict:
+            continue
+
+        if any(re.search(rf"\b{re.escape(low)}\b", s["concept"].lower()) for s in selected):
+            continue
+
+        selected.append({**item, "concept": phrase})
+        seen_lower.add(low)
+        used_groups.update(matched_groups)
+
+        if len(selected) >= max_items:
+            break
+
+    return selected
 
 
 def _synthesize_activating_prompt(
     prompt_style,
     prompt_source,
     arch_hint,
+    top_k,
     meta_info,
     static_winners,
     contextual_ranked,
 ):
-    """Compose a coherent natural or tag-based prompt from top activating signals."""
+    """Build a coherent, non-contradictory prompt strictly from the top_k highest-activating signals."""
     if prompt_style == "auto":
-        if any(x in arch_hint.lower() for x in ("sd1.5", "sdxl", "clip-only")):
-            eff_style = "tags"
-        else:
-            eff_style = "natural"
+        eff_style = "tags" if any(x in arch_hint.lower() for x in ("sd1.5", "sdxl", "clip-only")) else "natural"
     else:
         eff_style = prompt_style
 
@@ -1389,7 +1909,7 @@ def _synthesize_activating_prompt(
                 triggers.append(top_tag)
 
     for item in static_winners:
-        if item["z"] >= 3.5 and _is_clean_word(item["token"]):
+        if item["z"] >= 3.0 and _is_clean_word(item["token"]):
             tok = item["token"].strip()
             if tok.lower() not in {t.lower() for t in triggers}:
                 triggers.append(tok)
@@ -1399,67 +1919,84 @@ def _synthesize_activating_prompt(
     if not triggers and not contextual_ranked:
         return "", eff_style
 
-    by_cat = collections.defaultdict(list)
-    for item in contextual_ranked:
-        if item["z"] >= 0.85:
-            by_cat[item["category"]].append(item["concept"])
+    pool = contextual_ranked[:max(1, int(top_k))]
+    strong = [item for item in pool if item["lift"] > 1.0 and item["z"] >= 1.0]
+    if len(strong) < min(3, len(pool)):
+        strong = [item for item in pool if item["lift"] > 1.0][:min(4, len(pool))]
 
-    if not any(by_cat.values()) and contextual_ranked:
-        for item in contextual_ranked[:6]:
-            by_cat[item["category"]].append(item["concept"])
+    max_concepts = max(1, int(top_k) - len(triggers)) if eff_style == "tags" else min(max(3, int(top_k)), 14)
+    chosen = _dedup_and_resolve_conflicts(strong, max_items=max_concepts)
 
-    subj = _dedup_phrases(by_cat["subject"][:2])
-    style = _dedup_phrases(by_cat["style"][:2])
-    app = _dedup_phrases(by_cat["appearance"][:3])
-    cloth = _dedup_phrases(by_cat["clothing"][:2])
-    setting = _dedup_phrases(by_cat["setting"][:2])
-    light = _dedup_phrases(by_cat["lighting_camera"][:3])
-    mood = _dedup_phrases(by_cat["mood_aesthetic"][:2])
-    extra = _dedup_phrases(by_cat["vocab"][:3])
+    if not triggers and not chosen:
+        return "", eff_style
 
     if eff_style == "tags":
-        ordered = triggers + subj + app + cloth + setting + style + light + mood + extra
-        final_tags = _dedup_phrases(ordered)[:12]
-        return ", ".join(final_tags), eff_style
+        tag_list = list(triggers) + [x["concept"] for x in chosen]
+        deduped = []
+        seen = set()
+        for t in tag_list:
+            low = t.lower()
+            if low not in seen:
+                seen.add(low)
+                deduped.append(t)
+        return ", ".join(deduped[:int(top_k)]), eff_style
+
+    by_cat = collections.defaultdict(list)
+    for item in chosen:
+        by_cat[item["category"]].append(item["concept"])
+
+    clause_cap = 1 if top_k <= 6 else (2 if top_k <= 15 else 3)
+    style = by_cat["style"][:min(2, clause_cap)]
+    framing = by_cat["framing_pose"][:min(2, clause_cap)]
+    subj = by_cat["subject"][:min(2, clause_cap)]
+    app = by_cat["appearance"][:clause_cap + 1]
+    cloth = by_cat["clothing"][:min(2, clause_cap)]
+    setting = by_cat["setting"][:1 if top_k <= 12 else 2]
+    light = by_cat["lighting_camera"][:clause_cap]
+    mood = by_cat["mood_color"][:min(2, clause_cap)]
 
     parts = []
-    lead_style = " ".join(style[:2]) if style else ""
-    lead_subj = ", ".join(subj[:2]) if subj else ""
+    lead_style = ", ".join(style)
+    lead_framing = ", ".join(framing)
+    lead_subj = ", ".join(subj)
 
+    opening_bits = []
     if triggers:
-        trig_str = ", ".join(triggers)
-        if lead_style and lead_subj:
-            parts.append(f"{trig_str}, a {lead_style} depiction of {lead_subj}")
-        elif lead_subj:
-            parts.append(f"{trig_str}, {lead_subj}")
-        elif lead_style:
-            parts.append(f"{trig_str}, {lead_style} style")
-        else:
-            parts.append(trig_str)
-    else:
-        if lead_style and lead_subj:
-            parts.append(f"A {lead_style} depiction of {lead_subj}")
-        elif lead_subj:
-            parts.append(f"A detailed depiction of {lead_subj}")
-        elif lead_style:
-            parts.append(f"A {lead_style} composition")
+        opening_bits.append(", ".join(triggers))
 
+    if lead_style and lead_framing and lead_subj:
+        opening_bits.append(f"{lead_style}, {lead_framing} of {lead_subj}")
+    elif lead_style and lead_subj:
+        opening_bits.append(f"{lead_style} of {lead_subj}")
+    elif lead_framing and lead_subj:
+        opening_bits.append(f"{lead_framing} of {lead_subj}")
+    elif lead_style and lead_framing:
+        opening_bits.append(f"{lead_style}, {lead_framing}")
+    elif lead_subj:
+        opening_bits.append(lead_subj)
+    elif lead_style:
+        opening_bits.append(lead_style)
+    elif lead_framing:
+        opening_bits.append(lead_framing)
+
+    if opening_bits:
+        parts.append(", ".join(opening_bits))
     if app:
-        parts.append(f"featuring {', '.join(app)}")
+        parts.append(f"with {', '.join(app)}")
     if cloth:
         parts.append(f"wearing {', '.join(cloth)}")
     if setting:
-        parts.append(f"set in {', '.join(setting)}")
+        parts.append(f"in {', '.join(setting)}")
     if light:
-        parts.append(f"with {', '.join(light)}")
+        parts.append(", ".join(light))
     if mood:
-        parts.append(f"{', '.join(mood)} aesthetic")
-    if extra:
-        parts.append(f"incorporating {', '.join(extra)}")
+        parts.append(", ".join(mood))
 
     prompt = ", ".join(parts).strip()
-    if prompt and not prompt.endswith("."):
-        prompt += "."
+    if prompt:
+        prompt = prompt[0].upper() + prompt[1:]
+        if not prompt.endswith("."):
+            prompt += "."
     return prompt, eff_style
 
 
@@ -1469,22 +2006,30 @@ def _synthesize_activating_prompt(
 
 class LoRA_Token_Probe:
     @classmethod
-    def INPUT_TYPES(s):
+    def INPUT_TYPES(cls):
         loras = ["None"] + folder_paths.get_filename_list("loras")
         return {
             "required": {
                 "lora_name": (loras, {"default": "None"}),
                 "probe_mode": (
                     [
-                        "fast (concepts + static vocab)",
-                        "deep (concepts + 1500 vocab)",
+                        "fast (core visual concepts + static vocab)",
+                        "deep (extended visual concepts + static vocab)",
                         "metadata_only",
                     ],
-                    {"default": "fast (concepts + static vocab)"},
+                    {"default": "fast (core visual concepts + static vocab)"},
+                ),
+                "scoring_method": (
+                    list(SCORING_METHODS.keys()),
+                    {"default": "consensus_spectral (balanced, anti-outlier)"},
+                ),
+                "noise_guard": (
+                    list(NOISE_GUARD_MODES.keys()),
+                    {"default": "auto (domain-only on high noise)"},
                 ),
                 "prompt_style": (["auto", "natural", "tags"], {"default": "auto"}),
                 "prompt_source": (["weights_only", "weights_and_metadata"], {"default": "weights_only"}),
-                "top_k": ("INT", {"default": 20, "min": 5, "max": 100, "step": 1}),
+                "top_k": ("INT", {"default": 15, "min": 3, "max": 60, "step": 1}),
                 "use_disk_cache": ("BOOLEAN", {"default": True}),
             },
             "optional": {
@@ -1511,7 +2056,7 @@ class LoRA_Token_Probe:
     def _detect_architecture_hint(self, layers, tokenizers, cond_dim):
         keys_joined = " ".join(l["key"].lower() for l in layers[:120])
         tok_names = " ".join(tokenizers.keys()).lower()
-        if "txtfusion" in keys_joined:
+        if "txtfusion" in keys_joined or "qwen3vl" in tok_names:
             return "DiT (Krea 2)"
         if "cap_embedder" in keys_joined or "context_refiner" in keys_joined or "qwen" in tok_names:
             return "DiT (ZIT / Lumina2 / Qwen)"
@@ -1528,43 +2073,36 @@ class LoRA_Token_Probe:
         return "Generic LoRA"
 
     def _select_best_layers_for_dim(self, layers, dim, exclude_te=True):
-        """Pick layers matching input dim, preferring direct text-receiving and earliest DiT layers."""
-        matching = [
-            l for l in layers
-            if l["in_dim"] == dim and (not exclude_te or l["role"] not in ("token_embed", "text_encoder_early", "text_encoder_deep"))
-        ]
+        """Pick residual-stream input layers matching dim, excluding non_residual output projections."""
+        excluded_roles = {"non_residual"}
+        if exclude_te:
+            excluded_roles |= {"token_embed", "text_encoder_early", "text_encoder_deep"}
+
+        matching = [l for l in layers if l["in_dim"] == dim and l["role"] not in excluded_roles]
         if not matching:
             return [], False
 
-        direct_roles = {"cross_attn_text", "dit_text_input"}
-        direct_layers = [l for l in matching if l["role"] in direct_roles]
-        if direct_layers:
-            return direct_layers, False
+        for tier in (
+            {"cross_attn_text", "dit_text_input"},
+            {"dit_text_secondary", "dit_block0"},
+            {"dit_joint_early"},
+        ):
+            tier_layers = [l for l in matching if l["role"] in tier]
+            if tier_layers:
+                return tier_layers, False
 
-        early_roles = {"dit_block0", "dit_joint_early"}
-        early_layers = [l for l in matching if l["role"] in early_roles]
-        if early_layers:
-            return early_layers, False
+        # Deep fallback: focus on the earliest available block window (handles pruned start/middle/end)
+        numbered = [l for l in matching if l.get("block_idx") is not None]
+        if numbered:
+            min_b = min(l["block_idx"] for l in numbered)
+            window = [l for l in numbered if l["block_idx"] <= min_b + 4]
+            if window:
+                return window, True
 
         return matching, True
 
-    def probe_lora(
-        self,
-        lora_name,
-        probe_mode,
-        prompt_style,
-        prompt_source,
-        top_k,
-        use_disk_cache,
-        clip=None,
-        model=None,
-        lora=None,
-        custom_probe_words="",
-    ):
-        t0 = time.perf_counter()
-        diagnostics = []
-
-        # 1. Load LoRA layers & metadata from highest-priority source
+    def _load_lora_layers(self, lora_name, probe_mode, clip, model, lora):
+        """Load LoRA weights & safetensors metadata from highest-priority source."""
         layers = []
         skipped_layers = 0
         source_label = "None"
@@ -1580,9 +2118,7 @@ class LoRA_Token_Probe:
         elif lora_name and lora_name != "None":
             lora_path = folder_paths.get_full_path("loras", lora_name)
             if lora_path is None:
-                msg = f"[Trolljump LoRA Token Probe] Error: LoRA file '{lora_name}' not found."
-                print(msg)
-                return ("", msg)
+                return None, 0, lora_name, {}, f"LoRA file '{lora_name}' not found."
             raw_meta = _read_safetensors_metadata(lora_path)
             source_label = lora_name
             if probe_mode != "metadata_only":
@@ -1604,113 +2140,156 @@ class LoRA_Token_Probe:
                     src_parts.append(f"CLIP.patches ({len(c_layers)})")
             source_label = " + ".join(src_parts) if src_parts else "No LoRA source connected"
 
+        return layers, skipped_layers, source_label, raw_meta, None
+
+    def _run_stage1_static_vocab(self, layers, tokenizers, embeddings, compute_device, method, top_k, diagnostics):
+        """Run Stage 1A (direct token_embedding patches) and Stage 1B (full-vocab TE scan)."""
+        direct_embed_results = []
+        static_vocab_results = []
+        static_winners_flat = []
+
+        embed_layers = [l for l in layers if l["role"] == "token_embed"]
+        if embed_layers:
+            direct_embed_results = _scan_direct_token_embeddings(embed_layers, tokenizers, top_k)
+            for res in direct_embed_results:
+                static_winners_flat.extend(res["items"][:5])
+
+        # Stage 1B scans 50k-150k vocab rows; skip N*D ZCA SVD on 150k rows
+        te_method = "consensus_spectral" if method == "whitened_zca" else method
+        te_layers = [l for l in layers if l["role"] in ("text_encoder_early", "text_encoder_deep")]
+        if te_layers and embeddings:
+            for emb_info in embeddings:
+                matched_te = [l for l in te_layers if l["in_dim"] == emb_info["dim"]]
+                if not matched_te:
+                    continue
+                early_te = [l for l in matched_te if l["role"] == "text_encoder_early"]
+                active_te = early_te if early_te else matched_te
+
+                try:
+                    emb_weight = emb_info["module"].weight.detach()
+                    if emb_weight.device.type == "meta":
+                        continue
+                    E_cpu = emb_weight.float().cpu()
+                except Exception as e:
+                    diagnostics.append(f"Could not read embedding table '{emb_info['name']}': {e}")
+                    continue
+
+                probe_out = _probe_subspace(active_te, E_cpu, compute_device, method=te_method, chunk_size=8192)
+                if probe_out is None:
+                    continue
+
+                matched_tok = _match_tokenizer_to_embedding(emb_info, tokenizers)
+                hf_tok = matched_tok[1]["hf_tok"] if matched_tok else None
+                tname = matched_tok[0] if matched_tok else emb_info["name"]
+                inv_vocab = None
+                if hf_tok is not None and hasattr(hf_tok, "get_vocab"):
+                    try:
+                        inv_vocab = {v: k for k, v in hf_tok.get_vocab().items()}
+                    except Exception:
+                        pass
+
+                z_scores = probe_out["z_scores"]
+                lifts = probe_out["lifts"]
+                raw_scores = probe_out["raw_scores"]
+                agree_pct = probe_out["agree_pct"]
+
+                scan_k = min(max(top_k * 10, 300), z_scores.shape[0])
+                top_vals, top_idxs = torch.topk(z_scores, k=scan_k)
+
+                raw_top = []
+                clean_top = []
+                seen_clean = set()
+                for z_val, tid in zip(top_vals.tolist(), top_idxs.tolist()):
+                    tok_str = _decode_token_id(hf_tok, tid, inv_vocab) if hf_tok else f"<id:{tid}>"
+                    entry = {
+                        "token": tok_str,
+                        "id": int(tid),
+                        "z": float(z_val),
+                        "lift": float(lifts[tid].item()),
+                        "agree": float(agree_pct[tid].item()),
+                        "raw": float(raw_scores[tid].item()),
+                    }
+                    if len(raw_top) < min(12, top_k):
+                        raw_top.append(entry)
+                    if _is_clean_word(tok_str):
+                        low = tok_str.strip().lower()
+                        if low not in seen_clean:
+                            seen_clean.add(low)
+                            clean_top.append(entry)
+                            if len(clean_top) >= top_k:
+                                break
+
+                static_vocab_results.append({
+                    "encoder": tname,
+                    "emb_name": emb_info["name"],
+                    "vocab_size": E_cpu.shape[0],
+                    "layers_used": len(active_te),
+                    "early_only": bool(early_te),
+                    "selectivity_cv": probe_out["selectivity_cv"],
+                    "raw_top": raw_top,
+                    "clean_top": clean_top,
+                })
+                static_winners_flat.extend(clean_top[:5])
+
+        return direct_embed_results, static_vocab_results, static_winners_flat
+
+    def probe_lora(
+        self,
+        lora_name,
+        probe_mode,
+        scoring_method,
+        noise_guard,
+        prompt_style,
+        prompt_source,
+        top_k,
+        use_disk_cache,
+        clip=None,
+        model=None,
+        lora=None,
+        custom_probe_words="",
+    ):
+        t0 = time.perf_counter()
+        diagnostics = []
+        method_key = SCORING_METHODS.get(scoring_method, "consensus_spectral")
+        guard_key = NOISE_GUARD_MODES.get(noise_guard, "auto")
+
+        layers, skipped_layers, source_label, raw_meta, load_err = self._load_lora_layers(
+            lora_name, probe_mode, clip, model, lora
+        )
+        if load_err is not None:
+            msg = f"[Trolljump LoRA Token Probe] Error: {load_err}"
+            _safe_console_print(msg)
+            return ("", msg)
+
         meta_info = _extract_metadata_summary(raw_meta)
 
         if not layers and probe_mode != "metadata_only":
-            log_lines = [
-                "=== Trolljump LoRA Token Probe (Experimental) ===",
+            log_text = "\n".join([
+                "=== Trolljump LoRA Token Probe (v5) ===",
                 f"Source: {source_label}",
                 "",
                 "No active 2D/1x1 LoRA weights found. Connect LORA_MODEL, pick a lora_name,",
                 "or connect a MODEL/CLIP with applied LoRA patches.",
-            ]
-            log_text = "\n".join(log_lines)
-            print(log_text)
+            ])
+            _safe_console_print(log_text)
             return ("", log_text)
 
         role_counts = collections.Counter(l["role"] for l in layers)
         diff_count = sum(1 for l in layers if l["diff"] is not None)
         lowrank_count = len(layers) - diff_count
+        lora_block_coverage, _ = _summarize_block_coverage(layers)
 
-        # 2. Introspect CLIP
         tokenizers, embeddings = _discover_clip_components(clip)
         compute_device = comfy.model_management.get_torch_device()
 
-        # 3. Stage 1: Direct Embedding & Static Full-Vocab TE Scan
-        direct_embed_results = []
-        static_vocab_results = []
-        static_winners_flat = []
-
+        # Stage 1: Direct Embeddings & Full-Vocab TE Scan
+        direct_embed_results, static_vocab_results, static_winners_flat = [], [], []
         if probe_mode != "metadata_only" and clip is not None:
-            embed_layers = [l for l in layers if l["role"] == "token_embed"]
-            if embed_layers:
-                direct_embed_results = _scan_direct_token_embeddings(embed_layers, tokenizers, top_k)
-                for res in direct_embed_results:
-                    static_winners_flat.extend(res["items"][:5])
+            direct_embed_results, static_vocab_results, static_winners_flat = self._run_stage1_static_vocab(
+                layers, tokenizers, embeddings, compute_device, method_key, top_k, diagnostics
+            )
 
-            te_layers = [l for l in layers if l["role"] in ("text_encoder_early", "text_encoder_deep")]
-            if te_layers and embeddings:
-                for emb_info in embeddings:
-                    matched_te = [l for l in te_layers if l["in_dim"] == emb_info["dim"]]
-                    if not matched_te:
-                        continue
-                    early_te = [l for l in matched_te if l["role"] == "text_encoder_early"]
-                    active_te = early_te if early_te else matched_te
-
-                    try:
-                        emb_weight = emb_info["module"].weight.detach()
-                        if emb_weight.device.type == "meta":
-                            continue
-                        E_cpu = emb_weight.float().cpu()
-                    except Exception as e:
-                        diagnostics.append(f"Could not read embedding table '{emb_info['name']}': {e}")
-                        continue
-
-                    probe_out = _probe_subspace(active_te, E_cpu, compute_device, chunk_size=8192)
-                    if probe_out is None:
-                        continue
-
-                    matched_tok = _match_tokenizer_to_embedding(emb_info, tokenizers)
-                    hf_tok = matched_tok[1]["hf_tok"] if matched_tok else None
-                    tname = matched_tok[0] if matched_tok else emb_info["name"]
-                    inv_vocab = None
-                    if hf_tok is not None and hasattr(hf_tok, "get_vocab"):
-                        try:
-                            inv_vocab = {v: k for k, v in hf_tok.get_vocab().items()}
-                        except Exception:
-                            pass
-
-                    z_scores = probe_out["z_scores"]
-                    lifts = probe_out["lifts"]
-                    raw_scores = probe_out["raw_scores"]
-
-                    scan_k = min(max(top_k * 8, 250), z_scores.shape[0])
-                    top_vals, top_idxs = torch.topk(z_scores, k=scan_k)
-
-                    raw_top = []
-                    clean_top = []
-                    seen_clean = set()
-                    for z_val, tid in zip(top_vals.tolist(), top_idxs.tolist()):
-                        tok_str = _decode_token_id(hf_tok, tid, inv_vocab) if hf_tok else f"<id:{tid}>"
-                        entry = {
-                            "token": tok_str,
-                            "id": int(tid),
-                            "z": float(z_val),
-                            "lift": float(lifts[tid].item()),
-                            "raw": float(raw_scores[tid].item()),
-                        }
-                        if len(raw_top) < min(12, top_k):
-                            raw_top.append(entry)
-                        if _is_clean_word(tok_str):
-                            low = tok_str.strip().lower()
-                            if low not in seen_clean:
-                                seen_clean.add(low)
-                                clean_top.append(entry)
-                                if len(clean_top) >= top_k:
-                                    break
-
-                    static_vocab_results.append({
-                        "encoder": tname,
-                        "emb_name": emb_info["name"],
-                        "vocab_size": E_cpu.shape[0],
-                        "layers_used": len(active_te),
-                        "early_only": bool(early_te),
-                        "raw_top": raw_top,
-                        "clean_top": clean_top,
-                    })
-                    static_winners_flat.extend(clean_top[:5])
-
-        # 4. Stage 2: Contextual Concept & Vocabulary Probe
+        # Stage 2: Contextual Visual Concept Probe
         contextual_ranked = []
         category_stats = []
         custom_ranked = []
@@ -1719,10 +2298,16 @@ class LoRA_Token_Probe:
             "cache_hit": False,
             "projector": None,
             "probed_layers": 0,
+            "probed_keys": [],
+            "probed_min_block": None,
+            "block_coverage": lora_block_coverage,
             "deep_fallback": False,
             "baseline_raw": 0.0,
             "raw_std": 0.0,
+            "selectivity_cv": 0.0,
             "cond_dim": 0,
+            "bank_size": 0,
+            "sample_span": None,
         }
         active_ctx_layers = []
         ctx_probe_out = None
@@ -1736,6 +2321,8 @@ class LoRA_Token_Probe:
                 probe_bank = _build_or_load_probe_bank(clip, tokenizers, probe_mode, use_disk_cache)
                 contextual_meta["cache_hit"] = probe_bank["cache_hit"]
                 contextual_meta["cond_dim"] = probe_bank["cond_dim"]
+                contextual_meta["bank_size"] = len(probe_bank["concepts"])
+                contextual_meta["sample_span"] = probe_bank["sample_span"]
 
                 cond_mat = probe_bank["cond"]
                 pooled_mat = probe_bank["pooled"]
@@ -1743,28 +2330,34 @@ class LoRA_Token_Probe:
 
                 non_te_dims = {
                     l["in_dim"] for l in layers
-                    if l["role"] not in ("token_embed", "text_encoder_early", "text_encoder_deep")
+                    if l["role"] not in ("non_residual", "token_embed", "text_encoder_early", "text_encoder_deep")
                 }
 
                 X_slices = None
                 proj_debug = []
 
-                # 4A: Direct match (SD1.5/SDXL attn2, direct txt_in/cap_embedder LoRAs)
+                # 2A: Direct match (SD1.5/SDXL attn2, direct txt_in/cap_embedder LoRAs)
                 active_ctx_layers, deep_fb = self._select_best_layers_for_dim(layers, cond_dim, exclude_te=True)
                 if active_ctx_layers:
                     X_slices, _ = _prepare_probe_slices(cond_mat, 1, None, compute_device)
                     contextual_meta["deep_fallback"] = deep_fb
 
-                # 4B: Multi-layer concatenated LLM hidden states (e.g., Krea 2: 17920 = 7 x 2560 -> txtfusion)
+                # 2B: Multi-layer concatenated LLM hidden states ONLY when d matches
+                # the actual LLM embedding dim AND hits direct text-entry layers (e.g. Krea2 txtfusion).
                 if X_slices is None:
+                    llm_emb_dims = {e["dim"] for e in embeddings}
                     div_candidates = []
                     for d in sorted(non_te_dims, reverse=True):
+                        if llm_emb_dims and d not in llm_emb_dims:
+                            continue
                         if d >= 512 and cond_dim > d and cond_dim % d == 0:
                             k_split = cond_dim // d
                             if 2 <= k_split <= 32:
                                 cand_layers, cand_deep_fb = self._select_best_layers_for_dim(layers, d, exclude_te=True)
-                                if cand_layers:
-                                    div_candidates.append((0 if not cand_deep_fb else 1, -d, k_split, cand_layers, cand_deep_fb))
+                                if cand_layers and not cand_deep_fb and any(
+                                    l["role"] in ("dit_text_input", "cross_attn_text") for l in cand_layers
+                                ):
+                                    div_candidates.append((0, -d, k_split, cand_layers, cand_deep_fb))
                     if div_candidates:
                         div_candidates.sort()
                         _, _, k_split, cand_layers, cand_deep_fb = div_candidates[0]
@@ -1774,7 +2367,7 @@ class LoRA_Token_Probe:
                         contextual_meta["projector"] = f"multi-layer split {cond_dim} -> {k_split}x{cond_dim // k_split}"
                         contextual_meta["deep_fallback"] = cand_deep_fb
 
-                # 4C: Route through base model's text projector (ZIT cap_embedder, FLUX txt_in, Krea 2 txtfusion.projector)
+                # 2C: Route through base model's text projector (ZIT cap_embedder, FLUX txt_in, Krea 2 txtmlp/projector)
                 if X_slices is None:
                     proj_slices, proj_path, split_k, proj_mod, proj_debug = _find_and_project_via_model(
                         model, cond_mat, non_te_dims, compute_device
@@ -1793,7 +2386,7 @@ class LoRA_Token_Probe:
                                 contextual_meta["projector"] = f"{proj_path} -> {proj_slices.shape[2]}"
                             contextual_meta["deep_fallback"] = deep_fb
 
-                # 4D: Pooled CLIP output (e.g. vector_in / y_embedder)
+                # 2D: Pooled CLIP output (vector_in / y_embedder)
                 if X_slices is None and pooled_mat is not None:
                     active_ctx_layers, deep_fb = self._select_best_layers_for_dim(layers, pooled_mat.shape[1], exclude_te=True)
                     if active_ctx_layers:
@@ -1802,25 +2395,32 @@ class LoRA_Token_Probe:
                         contextual_meta["projector"] = "pooled_output"
                         contextual_meta["deep_fallback"] = deep_fb
 
-                # 4E: Fallback if LoRA only modifies Text Encoder layers matching cond_dim
+                # 2E: Fallback if LoRA only modifies Text Encoder layers matching cond_dim
                 if X_slices is None:
-                    te_match = [l for l in layers if l["in_dim"] == cond_dim]
+                    te_match = [l for l in layers if l["in_dim"] == cond_dim and l["role"] != "non_residual"]
                     if te_match:
                         active_ctx_layers = te_match
                         X_slices, _ = _prepare_probe_slices(cond_mat, 1, None, compute_device)
                         contextual_meta["projector"] = "text_encoder_direct"
 
                 if X_slices is not None and active_ctx_layers:
-                    ctx_probe_out = _probe_subspace_multislice(active_ctx_layers, X_slices, compute_device)
+                    ctx_probe_out = _probe_subspace_multislice(
+                        active_ctx_layers, X_slices, compute_device, method=method_key
+                    )
                     if ctx_probe_out is not None:
                         contextual_meta["status"] = "ok"
                         contextual_meta["probed_layers"] = len(active_ctx_layers)
+                        contextual_meta["probed_keys"] = [l["key"] for l in active_ctx_layers[:4]]
+                        _, probed_min_b = _summarize_block_coverage(active_ctx_layers)
+                        contextual_meta["probed_min_block"] = probed_min_b
                         contextual_meta["baseline_raw"] = ctx_probe_out["baseline_raw"]
                         contextual_meta["raw_std"] = ctx_probe_out["raw_std"]
+                        contextual_meta["selectivity_cv"] = ctx_probe_out["selectivity_cv"]
 
                         z_scores = ctx_probe_out["z_scores"]
                         lifts = ctx_probe_out["lifts"]
                         raw_scores = ctx_probe_out["raw_scores"]
+                        agree_pct = ctx_probe_out["agree_pct"]
 
                         order = torch.argsort(z_scores, descending=True).tolist()
                         for idx in order:
@@ -1829,45 +2429,46 @@ class LoRA_Token_Probe:
                                 "category": probe_bank["categories"][idx],
                                 "z": float(z_scores[idx].item()),
                                 "lift": float(lifts[idx].item()),
+                                "agree": float(agree_pct[idx].item()),
                                 "raw": float(raw_scores[idx].item()),
                             })
 
                         cat_buckets = collections.defaultdict(list)
                         for item in contextual_ranked:
-                            if item["category"] != "vocab":
-                                cat_buckets[item["category"]].append(item)
+                            cat_buckets[item["category"]].append(item)
                         for cat, items in cat_buckets.items():
-                            top3 = items[:3]
-                            mean_z = sum(x["z"] for x in top3) / max(1, len(top3))
+                            top_n = max(5, min(12, len(items) // 5))
+                            top_slice = items[:top_n]
+                            domain_score = sum(x["z"] for x in top_slice) / max(1, len(top_slice))
                             category_stats.append({
                                 "category": cat,
-                                "mean_top3_z": mean_z,
-                                "examples": [x["concept"] for x in top3],
+                                "domain_score": domain_score,
+                                "top_n": len(top_slice),
+                                "examples": [x["concept"] for x in items[:3]],
                             })
-                        category_stats.sort(key=lambda x: x["mean_top3_z"], reverse=True)
+                        category_stats.sort(key=lambda x: x["domain_score"], reverse=True)
 
                         if contextual_meta["deep_fallback"]:
                             diagnostics.append(
                                 "Only deep diffusion blocks matched (no early text-stream layers in this LoRA). "
-                                "Results reflect coarse visual-semantic alignment and may be noisier."
+                                "Static probing across skipped transformer blocks only resolves coarse domain reliably."
                             )
 
                         custom_list = [w.strip() for w in re.split(r"[,\n;]+", custom_probe_words or "") if w.strip()]
                         if custom_list:
                             for cand in custom_list:
                                 try:
-                                    c, p, toks = _encode_clip_single(clip, f"{probe_bank['template_prefix']}{cand}")
-                                    vec_2d = (
-                                        p.reshape(1, -1).float().cpu()
-                                        if (used_pooled_branch and isinstance(p, torch.Tensor))
-                                        else _extract_concept_vector(c, toks, probe_bank["prefix_ids"]).unsqueeze(0)
-                                    )
+                                    c, p, toks = _encode_clip_single(clip, cand)
+                                    if used_pooled_branch and isinstance(p, torch.Tensor):
+                                        vec_2d = p.reshape(1, -1).float().cpu()
+                                    else:
+                                        vec_1d, _ = _extract_concept_vector(
+                                            c, toks, probe_bank["empty_ids"], empty_seq=probe_bank["empty_seq"]
+                                        )
+                                        vec_2d = vec_1d.unsqueeze(0)
                                     c_slices, _ = _prepare_probe_slices(vec_2d, active_split_k, active_proj_mod, compute_device)
                                     if c_slices is not None:
-                                        c_lift, c_z = _probe_single_slices_against_baseline(
-                                            active_ctx_layers, c_slices, ctx_probe_out["mu_slices"],
-                                            ctx_probe_out["baseline_raw"], ctx_probe_out["raw_scores"], compute_device
-                                        )
+                                        c_lift, c_z = _probe_single_slices(active_ctx_layers, c_slices, ctx_probe_out, compute_device)
                                         if c_lift is not None:
                                             custom_ranked.append({"candidate": cand, "z": c_z, "lift": c_lift})
                                 except Exception:
@@ -1876,13 +2477,13 @@ class LoRA_Token_Probe:
                 else:
                     contextual_meta["status"] = "dim_mismatch"
                     diagnostics.append(
-                        f"Dimension mismatch: CLIP output dim={cond_dim}, while LoRA diffusion layers "
+                        f"Dimension mismatch: CLIP output dim={cond_dim}, while LoRA residual layers "
                         f"expect in_dim in {sorted(non_te_dims)[:6]}."
                     )
                     if model is None:
                         diagnostics.append(
                             "MODEL pin is not connected. Connect the base MODEL so the node can route embeddings "
-                            "through the model's text projector (cap_embedder / txt_in / txtfusion.projector)."
+                            "through the model's text projector (cap_embedder / txt_in / txtmlp)."
                         )
                     else:
                         diagnostics.extend(proj_debug)
@@ -1892,49 +2493,121 @@ class LoRA_Token_Probe:
         elif clip is None and probe_mode != "metadata_only":
             diagnostics.append("CLIP pin is not connected. Connect CLIP for weight probing (only metadata checked).")
 
-        # 5. Synthesize optimal activating prompt & self-verify
+        # Stage 3: Noise Guard check & Output synthesis
         arch_hint = self._detect_architecture_hint(layers, tokenizers, contextual_meta["cond_dim"])
-        suggested_prompt, eff_style = _synthesize_activating_prompt(
-            prompt_style=prompt_style,
-            prompt_source=prompt_source,
-            arch_hint=arch_hint,
-            meta_info=meta_info,
-            static_winners=static_winners_flat,
+        domain_only, guard_reasons = _evaluate_noise_guard(
+            guard_mode=guard_key,
+            contextual_meta=contextual_meta,
             contextual_ranked=contextual_ranked,
+            active_ctx_layers=active_ctx_layers,
+            static_winners=static_winners_flat,
         )
 
-        verify_lift, verify_z = None, None
-        if (
-            clip is not None
-            and active_ctx_layers
-            and ctx_probe_out is not None
-            and probe_bank is not None
-            and suggested_prompt
-        ):
-            try:
-                c, p, toks = _encode_clip_single(clip, suggested_prompt)
-                if used_pooled_branch and isinstance(p, torch.Tensor):
-                    p_vec_2d = p.reshape(1, -1).float().cpu()
-                else:
-                    p_vec_2d = _extract_concept_vector(c, toks, probe_bank["empty_ids"]).unsqueeze(0)
-                p_slices, _ = _prepare_probe_slices(p_vec_2d, active_split_k, active_proj_mod, compute_device)
-                if p_slices is not None:
-                    verify_lift, verify_z = _probe_single_slices_against_baseline(
-                        active_ctx_layers,
-                        p_slices,
-                        ctx_probe_out["mu_slices"],
-                        ctx_probe_out["baseline_raw"],
-                        ctx_probe_out["raw_scores"],
-                        compute_device,
-                    )
-            except Exception:
-                pass
+        if domain_only:
+            suggested_prompt = _synthesize_domain_only_output(prompt_source, meta_info, category_stats)
+            eff_style = "domain_only"
+            verify_lift, verify_z = None, None
+        else:
+            suggested_prompt, eff_style = _synthesize_activating_prompt(
+                prompt_style=prompt_style,
+                prompt_source=prompt_source,
+                arch_hint=arch_hint,
+                top_k=top_k,
+                meta_info=meta_info,
+                static_winners=static_winners_flat,
+                contextual_ranked=contextual_ranked,
+            )
+            verify_lift, verify_z = None, None
+            if (
+                clip is not None
+                and active_ctx_layers
+                and ctx_probe_out is not None
+                and probe_bank is not None
+                and suggested_prompt
+            ):
+                try:
+                    c, p, toks = _encode_clip_single(clip, suggested_prompt)
+                    if used_pooled_branch and isinstance(p, torch.Tensor):
+                        p_vec_2d = p.reshape(1, -1).float().cpu()
+                    else:
+                        p_vec_1d, _ = _extract_concept_vector(
+                            c, toks, probe_bank["empty_ids"], empty_seq=probe_bank["empty_seq"]
+                        )
+                        p_vec_2d = p_vec_1d.unsqueeze(0)
+                    p_slices, _ = _prepare_probe_slices(p_vec_2d, active_split_k, active_proj_mod, compute_device)
+                    if p_slices is not None:
+                        verify_lift, verify_z = _probe_single_slices(active_ctx_layers, p_slices, ctx_probe_out, compute_device)
+                except Exception:
+                    pass
 
         elapsed = time.perf_counter() - t0
+        log_text = self._format_report(
+            source_label=source_label,
+            probe_mode=probe_mode,
+            scoring_method=method_key,
+            noise_guard=guard_key,
+            domain_only=domain_only,
+            guard_reasons=guard_reasons,
+            prompt_style=eff_style,
+            prompt_source=prompt_source,
+            top_k=top_k,
+            arch_hint=arch_hint,
+            layers=layers,
+            lowrank_count=lowrank_count,
+            diff_count=diff_count,
+            skipped_layers=skipped_layers,
+            role_counts=role_counts,
+            tokenizers=tokenizers,
+            meta_info=meta_info,
+            direct_embed_results=direct_embed_results,
+            static_vocab_results=static_vocab_results,
+            contextual_meta=contextual_meta,
+            contextual_ranked=contextual_ranked,
+            category_stats=category_stats,
+            custom_ranked=custom_ranked,
+            suggested_prompt=suggested_prompt,
+            verify_lift=verify_lift,
+            verify_z=verify_z,
+            diagnostics=diagnostics,
+            elapsed=elapsed,
+        )
 
-        # 6. Format human-readable monospace log
+        _safe_console_print("\n" + log_text + "\n")
+        return (suggested_prompt, log_text)
+
+    def _format_report(
+        self,
+        source_label,
+        probe_mode,
+        scoring_method,
+        noise_guard,
+        domain_only,
+        guard_reasons,
+        prompt_style,
+        prompt_source,
+        top_k,
+        arch_hint,
+        layers,
+        lowrank_count,
+        diff_count,
+        skipped_layers,
+        role_counts,
+        tokenizers,
+        meta_info,
+        direct_embed_results,
+        static_vocab_results,
+        contextual_meta,
+        contextual_ranked,
+        category_stats,
+        custom_ranked,
+        suggested_prompt,
+        verify_lift,
+        verify_z,
+        diagnostics,
+        elapsed,
+    ):
         lines = []
-        lines.append("=== Trolljump LoRA Token Probe (Experimental) ===")
+        lines.append("=== Trolljump LoRA Token Probe (v5) ===")
         lines.append(f"Source:        {source_label}")
         if probe_mode != "metadata_only":
             lines.append(f"Layers:        {len(layers)} active ({lowrank_count} low-rank, {diff_count} diff) | Skipped: {skipped_layers}")
@@ -1944,21 +2617,31 @@ class LoRA_Token_Probe:
             lines.append(f"CLIP Encoders: {tok_summary} | cond_dim={contextual_meta['cond_dim']}")
         else:
             lines.append("CLIP Encoders: (not connected)")
+
         cache_str = "HIT" if contextual_meta["cache_hit"] else "BUILT"
         if contextual_meta["status"] == "skipped":
             cache_str = "N/A"
-        lines.append(f"Probe Mode:    {probe_mode} | Cache: {cache_str} ({CACHE_VERSION}) | Time: {elapsed:.3f} s")
+        lines.append(
+            f"Scoring:       {scoring_method} | Noise Guard: {noise_guard} | "
+            f"Bank: {contextual_meta['bank_size']} | Top-K: {top_k} | Cache: {cache_str} ({CACHE_VERSION}) | Time: {elapsed:.3f} s"
+        )
+
+        if contextual_meta["sample_span"] is not None:
+            word, (s_i, e_i, slen) = contextual_meta["sample_span"]
+            lines.append(f"Span Check:    '{word}' -> isolated [{s_i}:{e_i}] ({e_i - s_i} tok) out of seq_len={slen}")
 
         if layers:
             lines.append("")
             lines.append("--- LoRA Layer Breakdown ---")
             for role in (
                 "token_embed", "text_encoder_early", "text_encoder_deep",
-                "cross_attn_text", "dit_text_input", "dit_block0", "dit_joint_early", "diffusion_deep",
+                "cross_attn_text", "dit_text_input", "dit_text_secondary",
+                "dit_block0", "dit_joint_early", "diffusion_deep", "non_residual",
             ):
                 cnt = role_counts.get(role, 0)
                 if cnt > 0:
-                    lines.append(f"  [{role:<18}] {cnt:4d} layers")
+                    note = " (excluded from text probe)" if role == "non_residual" else ""
+                    lines.append(f"  [{role:<18}] {cnt:4d} layers{note}")
 
         lines.append("")
         lines.append("--- Metadata Inspection (.safetensors header) ---")
@@ -1991,12 +2674,14 @@ class LoRA_Token_Probe:
             for res in static_vocab_results:
                 scope = "early layers" if res["early_only"] else "all TE layers"
                 lines.append(
-                    f"  Encoder: {res['encoder']} (vocab={res['vocab_size']}, {res['layers_used']} {scope})"
+                    f"  Encoder: {res['encoder']} (vocab={res['vocab_size']}, {res['layers_used']} {scope}, "
+                    f"selectivity CV={res['selectivity_cv']:.1f}%)"
                 )
-                lines.append("  Top Clean Words:")
-                for i, item in enumerate(res["clean_top"][:min(top_k, 15)], 1):
+                lines.append(f"  Top-{min(top_k, len(res['clean_top']))} Clean Words:")
+                for i, item in enumerate(res["clean_top"][:top_k], 1):
                     lines.append(
-                        f"  {i:2d}. {item['token'].strip():<22} | Z={item['z']:+6.2f} | Lift={item['lift']:.2f}x | id={item['id']}"
+                        f"  {i:2d}. {item['token'].strip():<22} | Z={item['z']:+6.2f} | Lift={item['lift']:.2f}x | "
+                        f"Agree={item['agree']:4.0f}% | id={item['id']}"
                     )
                 raw_preview = ", ".join(f"{x['token']!r}({x['z']:+.1f}s)" for x in res["raw_top"][:8])
                 lines.append(f"  Raw Top Subtokens: {raw_preview}")
@@ -2004,26 +2689,45 @@ class LoRA_Token_Probe:
         if contextual_meta["status"] == "ok":
             lines.append("")
             proj_note = f" via {contextual_meta['projector']}" if contextual_meta["projector"] else " (direct match)"
-            lines.append(f"--- Stage 2: Contextual Concept Probe ({contextual_meta['probed_layers']} layers{proj_note}) ---")
+            lines.append(f"--- Stage 2: Visual Concept Probe ({contextual_meta['probed_layers']} layers{proj_note}) ---")
+            if contextual_meta["probed_keys"]:
+                sample_k = ", ".join(contextual_meta["probed_keys"])
+                more = f" (+{contextual_meta['probed_layers'] - len(contextual_meta['probed_keys'])} more)" if contextual_meta["probed_layers"] > len(contextual_meta["probed_keys"]) else ""
+                lines.append(f"  Probed Layers:   {sample_k}{more}")
+            if contextual_meta.get("block_coverage"):
+                probed_note = (
+                    f" | Probed from block {contextual_meta['probed_min_block']}"
+                    if contextual_meta.get("probed_min_block") is not None
+                    else ""
+                )
+                lines.append(f"  Block Coverage:  {contextual_meta['block_coverage']}{probed_note}")
             lines.append(
-                f"  Neutral Baseline Gain: {contextual_meta['baseline_raw']:.5f} | Spread (std): {contextual_meta['raw_std']:.5f}"
+                f"  Algorithm: {scoring_method} | Mean Gain: {contextual_meta['baseline_raw']:.5f} | "
+                f"Selectivity (CV): {contextual_meta['selectivity_cv']:.1f}%"
             )
-            lines.append(f"  Top-{min(top_k, len(contextual_ranked))} Hottest Concepts (Contrastive Z-Score):")
+            lines.append(f"  Top-{min(top_k, len(contextual_ranked))} Hottest Concepts:")
             for i, item in enumerate(contextual_ranked[:top_k], 1):
                 cat_tag = f"[{item['category']}]"
                 lines.append(
-                    f"  {i:2d}. {cat_tag:<17} {item['concept']:<24} | Z={item['z']:+6.2f} | Lift={item['lift']:.2f}x"
+                    f"  {i:2d}. {cat_tag:<17} {item['concept']:<26} | Z={item['z']:+6.2f} | "
+                    f"Lift={item['lift']:.2f}x | Agree={item['agree']:4.0f}%"
                 )
+
+            if len(contextual_ranked) >= 10:
+                cold_preview = ", ".join(
+                    f"{x['concept']} ({x['lift']:.2f}x)" for x in contextual_ranked[-5:][::-1]
+                )
+                lines.append(f"  Coldest / Anti-Activating: {cold_preview}")
 
             if category_stats:
                 lines.append("")
-                lines.append("--- Semantic Category Profile (Mean Top-3 Z-Score) ---")
-                max_z = max(max(c["mean_top3_z"] for c in category_stats), 1.0)
+                lines.append("--- Semantic Domain Profile (Robust Top-20% Mean Z-Score) ---")
+                max_z = max(max(c["domain_score"] for c in category_stats), 1.0)
                 for c in category_stats:
-                    bar_len = int(max(0.0, min(1.0, c["mean_top3_z"] / max_z)) * 12)
+                    bar_len = int(max(0.0, min(1.0, c["domain_score"] / max_z)) * 12)
                     bar = ("#" * bar_len).ljust(12, ".")
                     ex = ", ".join(c["examples"])
-                    lines.append(f"  {c['category']:<16} | {bar} | {c['mean_top3_z']:+5.2f} ({ex})")
+                    lines.append(f"  {c['category']:<16} | {bar} | {c['domain_score']:+5.2f} ({ex})")
 
         if custom_ranked:
             lines.append("")
@@ -2032,14 +2736,18 @@ class LoRA_Token_Probe:
                 lines.append(f"  {i:2d}. {item['candidate']:<28} | Z={item['z']:+6.2f} | Lift={item['lift']:.2f}x")
 
         lines.append("")
-        lines.append("--- Synthesized Optimal Activating Prompt ---")
-        if suggested_prompt:
-            lines.append(f"  Style: {eff_style} | Source: {prompt_source}")
+        lines.append("--- Synthesized Output ---")
+        if domain_only:
+            lines.append(f"  Mode: DOMAIN-ONLY (Noise Guard: {'; '.join(guard_reasons)})")
+            lines.append("  Note: Specific token synthesis suppressed to prevent noise hallucinations.")
+            lines.append(f"  >>> {suggested_prompt}")
+        elif suggested_prompt:
+            lines.append(f"  Mode: FULL PROMPT | Style: {prompt_style} | Source: {prompt_source} | Top-K Budget: {top_k}")
             if verify_lift is not None:
-                lines.append(f"  Verified Activation Lift: {verify_lift:.2f}x over neutral baseline (Z={verify_z:+.2f})")
+                lines.append(f"  Verified Activation Lift: {verify_lift:.2f}x over mean baseline (Z={verify_z:+.2f})")
             lines.append(f"  >>> {suggested_prompt}")
         else:
-            lines.append("  (No prompt synthesized — see Diagnostics below)")
+            lines.append("  (No output synthesized — see Diagnostics below)")
 
         if diagnostics:
             lines.append("")
@@ -2047,6 +2755,4 @@ class LoRA_Token_Probe:
             for d in diagnostics:
                 lines.append(f"  - {d}")
 
-        log_text = "\n".join(lines)
-        print("\n" + log_text + "\n")
-        return (suggested_prompt, log_text)
+        return "\n".join(lines)

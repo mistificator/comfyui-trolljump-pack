@@ -8,6 +8,13 @@ import torch.nn.functional as F
 
 import comfy.lora
 
+try:
+    from comfy.patcher_extension import WrappersMP
+    _HAS_OUTER_SAMPLE_WRAPPER = True
+except ImportError:
+    WrappersMP = None
+    _HAS_OUTER_SAMPLE_WRAPPER = False
+
 from .lora_static_scanner import (
     _clean_base_key,
     _extract_model_skeleton,
@@ -18,18 +25,6 @@ from .lora_static_scanner import (
     _safe_console_print,
     _unpack_model_patch_item,
 )
-
-
-# ---------------------------------------------------------------------------
-# Wildcard Trigger Type (Accepts LATENT, IMAGE, or any post-sampler output)
-# ---------------------------------------------------------------------------
-
-class _AnyType(str):
-    def __ne__(self, __value: object) -> bool:
-        return False
-
-
-ANY_TYPE = _AnyType("*")
 
 
 # ---------------------------------------------------------------------------
@@ -45,6 +40,52 @@ def _extract_first_tensor(obj) -> torch.Tensor | None:
             if isinstance(item, torch.Tensor):
                 return item
     return None
+
+
+def _safe_compute_dtype(dtype: torch.dtype) -> torch.dtype:
+    """Returns a standard floating dtype safe for matmul/conv (guards against FP8 activations)."""
+    if dtype in (torch.float16, torch.bfloat16, torch.float32):
+        return dtype
+    return torch.float32
+
+
+def _detach_usable_tensor(t: torch.Tensor) -> torch.Tensor:
+    """Detaches a tensor and dequantizes quantized tensor subclasses if needed."""
+    out = t.detach()
+    if hasattr(out, "dequantize"):
+        try:
+            out = out.dequantize()
+        except Exception:
+            pass
+    return out
+
+
+def _apply_conv(
+    module: torch.nn.Module,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    use_module_params: bool = True,
+) -> torch.Tensor:
+    """Dispatches 1D/2D/3D convolution matching the hooked nn.Conv module."""
+    if isinstance(module, torch.nn.Conv1d):
+        conv_fn = F.conv1d
+    elif isinstance(module, torch.nn.Conv2d):
+        conv_fn = F.conv2d
+    elif isinstance(module, torch.nn.Conv3d):
+        conv_fn = F.conv3d
+    else:
+        raise TypeError(f"Unsupported conv module: {type(module).__name__}")
+
+    if use_module_params:
+        return conv_fn(
+            x,
+            weight,
+            stride=module.stride,
+            padding=module.padding,
+            dilation=module.dilation,
+            groups=module.groups,
+        )
+    return conv_fn(x, weight)
 
 
 def _extract_timestep_scalar(timestep) -> float:
@@ -71,7 +112,7 @@ def _compile_layer_probe(module: torch.nn.Module, patch_list: list) -> dict | No
 
     # Group linear low-rank patches by offset so overlapping patches sum exactly
     # and disjoint output slices sum orthogonally in squared norm.
-    linear_groups = collections.defaultdict(list)  # (offset_key) -> list[(B_scaled, A, rank)]
+    linear_groups = collections.defaultdict(list)  # offset_key -> list[(B_scaled, A, rank)]
     fallback_ops = []
 
     total_rank = 0
@@ -111,7 +152,11 @@ def _compile_layer_probe(module: torch.nn.Module, patch_list: list) -> dict | No
             patch_count += 1
 
             if alpha is not None:
-                alpha_val = float(alpha.detach().cpu().float().mean().item()) if isinstance(alpha, torch.Tensor) else float(alpha)
+                alpha_val = (
+                    float(alpha.detach().cpu().float().mean().item())
+                    if isinstance(alpha, torch.Tensor)
+                    else float(alpha)
+                )
                 scale = eff_strength * (alpha_val / float(max(1, rank)))
             else:
                 alpha_val = float(rank)
@@ -129,9 +174,9 @@ def _compile_layer_probe(module: torch.nn.Module, patch_list: list) -> dict | No
                 if isinstance(offset, tuple) and len(offset) == 3:
                     off_key = (int(offset[0]), int(offset[1]), int(offset[2]))
 
-                linear_groups[off_key].append((b_mat * scale, a_mat, rank))
+                linear_groups[off_key].append((b_mat.float() * scale, a_mat.float(), rank))
             else:
-                # Fallback path for Conv / LoCon layers
+                # Fallback path for Conv1d/2d/3d / LoCon layers
                 fallback_ops.append({
                     "kind": "conv_lora" if is_conv else "generic_lora",
                     "up": up.detach().to(device="cpu"),
@@ -146,7 +191,9 @@ def _compile_layer_probe(module: torch.nn.Module, patch_list: list) -> dict | No
             diff_t = pdata[0] if isinstance(pdata, (tuple, list)) else pdata
             if isinstance(diff_t, torch.Tensor):
                 patch_count += 1
-                inferred_shape = [int(d) for d in diff_t.shape]
+                # Avoid overwriting a 2D/4D weight shape with a 1D bias shape
+                if inferred_shape is None or diff_t.ndim >= 2:
+                    inferred_shape = [int(d) for d in diff_t.shape]
                 fallback_ops.append({
                     "kind": "dense_diff",
                     "diff": diff_t.detach().to(device="cpu"),
@@ -163,7 +210,7 @@ def _compile_layer_probe(module: torch.nn.Module, patch_list: list) -> dict | No
 
         # Group by matching (m, n) inside the same offset bucket
         by_shape = collections.defaultdict(list)
-        for b_s, a_m, r in factors:
+        for b_s, a_m, _r in factors:
             by_shape[(b_s.shape[0], a_m.shape[1])].append((b_s, a_m))
 
         for _, pair_list in by_shape.items():
@@ -174,7 +221,8 @@ def _compile_layer_probe(module: torch.nn.Module, patch_list: list) -> dict | No
                 a_cat = torch.cat([p[1] for p in pair_list], dim=0)
 
             # Precompute exact (r_tot x r_tot) Gram matrix of B_scaled in float32
-            gram_b = torch.matmul(b_cat.T, b_cat).contiguous()
+            b_f32 = b_cat.float()
+            gram_b = torch.matmul(b_f32.T, b_f32).contiguous()
             # Keep A in fp16 on CPU to minimize PCIe bandwidth during hooks
             a_store = a_cat.to(dtype=torch.float16).contiguous()
             fast_linear_ops.append((a_store, gram_b, in_slice))
@@ -197,24 +245,31 @@ def _compile_layer_probe(module: torch.nn.Module, patch_list: list) -> dict | No
 def _eval_probe_delta_sq(
     module: torch.nn.Module,
     x: torch.Tensor,
+    y_shape: tuple[int, ...],
     probe: dict,
 ) -> float:
     """
     Evaluates ||delta_y||_2^2 for a hooked module under torch.no_grad().
-    Uses the O(r^2) Gram trick for standard linear LoRA projections.
+    Uses the O(r^2) Gram trick for standard linear LoRA projections and guards
+    against FP8 / quantized activation dtypes.
     """
     delta_sq = 0.0
-    device = x.device
+    x_clean = _detach_usable_tensor(x)
+    device = x_clean.device
+    work_dtype = _safe_compute_dtype(x_clean.dtype)
+    x_work = x_clean if x_clean.dtype == work_dtype else x_clean.to(dtype=work_dtype)
+
+    is_conv = isinstance(module, (torch.nn.Conv1d, torch.nn.Conv2d, torch.nn.Conv3d))
 
     # 1. Ultra-fast Gram path for Linear low-rank LoRAs
     if probe["fast_linear_ops"]:
-        x_2d = x.reshape(-1, x.shape[-1])
+        x_2d = x_work.reshape(-1, x_work.shape[-1])
         for a_cpu, gram_b_cpu, in_slice in probe["fast_linear_ops"]:
             x_cur = x_2d[:, in_slice[0] : in_slice[1]] if in_slice is not None else x_2d
             if x_cur.shape[-1] != a_cpu.shape[1]:
                 continue
 
-            a_dev = a_cpu.to(device=device, dtype=x_cur.dtype)
+            a_dev = a_cpu.to(device=device, dtype=work_dtype)
             h = torch.matmul(x_cur, a_dev.T).float()
             if not torch.isfinite(h).all():
                 a_dev_f = a_cpu.to(device=device, dtype=torch.float32)
@@ -226,64 +281,76 @@ def _eval_probe_delta_sq(
             if val > 0.0 and math.isfinite(val):
                 delta_sq += val
 
-    # 2. Fallback path for Conv / LoCon / Dense Diff
+    # 2. Fallback path for Conv1d/2d/3d / LoCon / Dense Diff / Bias Diff
     if probe["fallback_ops"]:
+        y_numel = 1
+        for d in y_shape:
+            y_numel *= int(d)
+
         for op in probe["fallback_ops"]:
             kind = op["kind"]
             scale = float(op["scale"])
             offset = op["offset"]
 
             if kind == "dense_diff":
-                diff_dev = op["diff"].to(device=device, dtype=x.dtype)
-                if isinstance(module, torch.nn.Linear) and diff_dev.ndim == 2:
-                    x_in = x
+                diff_dev = op["diff"].to(device=device, dtype=work_dtype)
+
+                if diff_dev.ndim == 1:
+                    # 1D bias perturbation broadcast across batch/tokens/spatial dims
+                    if y_numel > 0 and len(y_shape) >= 1:
+                        ch_dim = int(y_shape[1]) if (is_conv and len(y_shape) >= 2) else int(y_shape[-1])
+                        positions = y_numel // max(1, ch_dim)
+                        b_sq = float(torch.sum((diff_dev.float() * scale) ** 2).item())
+                        val = float(positions) * b_sq
+                        if val > 0.0 and math.isfinite(val):
+                            delta_sq += val
+
+                elif isinstance(module, torch.nn.Linear) and diff_dev.ndim == 2:
+                    x_in = x_work
                     if isinstance(offset, tuple) and len(offset) == 3 and offset[0] == 1:
-                        x_in = x[..., offset[1] : offset[1] + offset[2]]
+                        x_in = x_work[..., offset[1] : offset[1] + offset[2]]
                     if x_in.shape[-1] == diff_dev.shape[1]:
                         dy = F.linear(x_in, diff_dev) * scale
-                        delta_sq += float(torch.sum(dy.float() ** 2).item())
-                elif isinstance(module, torch.nn.Conv2d) and diff_dev.ndim == 4:
-                    dy = F.conv2d(
-                        x,
-                        diff_dev,
-                        stride=module.stride,
-                        padding=module.padding,
-                        dilation=module.dilation,
-                        groups=module.groups,
-                    ) * scale
-                    delta_sq += float(torch.sum(dy.float() ** 2).item())
+                        val = float(torch.sum(dy.float() ** 2).item())
+                        if val > 0.0 and math.isfinite(val):
+                            delta_sq += val
 
-            elif kind == "conv_lora" and isinstance(module, torch.nn.Conv2d):
-                up_d = op["up"].to(device=device, dtype=x.dtype)
-                down_d = op["down"].to(device=device, dtype=x.dtype)
-                mid_d = op["mid"].to(device=device, dtype=x.dtype) if op["mid"] is not None else None
+                elif is_conv and diff_dev.ndim == x_work.ndim:
+                    x_in = x_work
+                    if isinstance(offset, tuple) and len(offset) == 3 and offset[0] == 1:
+                        x_in = x_work[:, offset[1] : offset[1] + offset[2]]
+                    if x_in.shape[1] == diff_dev.shape[1] * module.groups:
+                        dy = _apply_conv(module, x_in, diff_dev, use_module_params=True) * scale
+                        val = float(torch.sum(dy.float() ** 2).item())
+                        if val > 0.0 and math.isfinite(val):
+                            delta_sq += val
 
-                if mid_d is not None:
-                    h = F.conv2d(x, down_d)
-                    h = F.conv2d(
-                        h,
-                        mid_d,
-                        stride=module.stride,
-                        padding=module.padding,
-                        dilation=module.dilation,
-                        groups=module.groups,
-                    )
-                    dy = F.conv2d(h, up_d) * scale
-                else:
-                    h = F.conv2d(
-                        x,
-                        down_d,
-                        stride=module.stride,
-                        padding=module.padding,
-                        dilation=module.dilation,
-                        groups=module.groups,
-                    )
-                    dy = F.conv2d(h, up_d) * scale
-                delta_sq += float(torch.sum(dy.float() ** 2).item())
+            elif kind == "conv_lora" and is_conv:
+                x_in = x_work
+                if isinstance(offset, tuple) and len(offset) == 3 and offset[0] == 1:
+                    x_in = x_work[:, offset[1] : offset[1] + offset[2]]
+
+                up_d = op["up"].to(device=device, dtype=work_dtype)
+                down_d = op["down"].to(device=device, dtype=work_dtype)
+                mid_d = op["mid"].to(device=device, dtype=work_dtype) if op["mid"] is not None else None
+
+                if down_d.ndim == x_in.ndim and up_d.ndim == x_in.ndim:
+                    if mid_d is not None:
+                        h = _apply_conv(module, x_in, down_d, use_module_params=False)
+                        h = _apply_conv(module, h, mid_d, use_module_params=True)
+                        dy = _apply_conv(module, h, up_d, use_module_params=False) * scale
+                    else:
+                        h = _apply_conv(module, x_in, down_d, use_module_params=True)
+                        dy = _apply_conv(module, h, up_d, use_module_params=False) * scale
+                    val = float(torch.sum(dy.float() ** 2).item())
+                    if val > 0.0 and math.isfinite(val):
+                        delta_sq += val
 
             elif kind == "generic_lora":
                 b_mat, a_mat = _flatten_lora_pair(op["up"], op["down"], op["mid"])
-                x_2d = x.reshape(-1, x.shape[-1])
+                x_2d = x_work.reshape(-1, x_work.shape[-1])
+                if isinstance(offset, tuple) and len(offset) == 3 and offset[0] == 1:
+                    x_2d = x_2d[:, offset[1] : offset[1] + offset[2]]
                 if x_2d.shape[-1] == a_mat.shape[1]:
                     a_dev = a_mat.to(device=device, dtype=torch.float32)
                     b_dev = b_mat.to(device=device, dtype=torch.float32)
@@ -329,7 +396,7 @@ class LoRAProfileSession:
         self.hook_errors = 0
 
     def reset(self) -> None:
-        """Clears previous run measurements when a new sampling pass starts on a cached Probe."""
+        """Clears previous run measurements when a new sampling pass starts."""
         self.consumed = False
         self.raw_call_counter = 0
         self.step_timesteps.clear()
@@ -411,7 +478,9 @@ class LoRA_Dynamic_Probe:
                 loaded_patches = comfy.lora.load_lora(lora, key_map)
                 new_model.add_patches(loaded_patches, strength_patch=lora_strength)
                 for raw_k, patch_obj in loaded_patches.items():
-                    target_patches[raw_k].append((lora_strength, patch_obj, 1.0, None))
+                    # Preserve slice offsets from tuple keys like (weight_key, (dim, start, length))
+                    offset = raw_k[1] if isinstance(raw_k, tuple) and len(raw_k) > 1 else None
+                    target_patches[raw_k].append((lora_strength, patch_obj, 1.0, offset))
         else:
             source_desc = "MODEL.patches (dynamic runtime probe)"
             raw_patches = getattr(new_model, "patches", {}) or {}
@@ -459,11 +528,29 @@ class LoRA_Dynamic_Probe:
             sample_every_n=sample_every_n,
         )
 
+        # Reset session at the start of every sampling pass so Cancel/OOM never leaks stale steps
+        if _HAS_OUTER_SAMPLE_WRAPPER and hasattr(new_model, "add_wrapper"):
+            def outer_sample_reset_wrapper(executor, *args, **kwargs):
+                session.reset()
+                return executor(*args, **kwargs)
+
+            try:
+                if hasattr(new_model, "add_wrapper_with_key"):
+                    new_model.add_wrapper_with_key(
+                        WrappersMP.OUTER_SAMPLE,
+                        "trolljump_lora_dynamic_probe_reset",
+                        outer_sample_reset_wrapper,
+                    )
+                else:
+                    new_model.add_wrapper(WrappersMP.OUTER_SAMPLE, outer_sample_reset_wrapper)
+            except Exception:
+                pass
+
         # Chain any existing model_function_wrapper so other nodes keep working
         prev_wrapper = new_model.model_options.get("model_function_wrapper", None)
 
         def profiler_wrapper(apply_model_func, params):
-            # Auto-reset if a previous run was already reported (supports cached Probe on seed changes)
+            # Fallback auto-reset if sampler bypassed OUTER_SAMPLE
             if session.consumed:
                 session.reset()
 
@@ -490,10 +577,11 @@ class LoRA_Dynamic_Probe:
                             if x_t is None or y_t is None or y_t.numel() == 0:
                                 return
 
-                            d_sq = _eval_probe_delta_sq(mod, x_t, probe_cfg)
-                            y_norm = float(torch.linalg.vector_norm(y_t.detach().float()).item())
+                            y_clean = _detach_usable_tensor(y_t)
+                            d_sq = _eval_probe_delta_sq(mod, x_t, tuple(y_clean.shape), probe_cfg)
+                            y_norm = float(torch.linalg.vector_norm(y_clean.float()).item())
                             o_sq = y_norm * y_norm
-                            n_el = int(y_t.numel())
+                            n_el = int(y_clean.numel())
 
                             prev = step_accum.get(c_key)
                             if prev is None:
@@ -579,7 +667,6 @@ def _build_dynamic_report(
     all_entries: list[dict],
 ) -> str:
     rows = heatmap_data["rows"]
-    cols = heatmap_data["cols"]
     stats = heatmap_data["stats"]
     num_steps = len(session.step_timesteps)
     is_pct = metric_key in ("rel_mean", "rel_max", "early_rel", "mid_rel", "late_rel")
@@ -597,6 +684,8 @@ def _build_dynamic_report(
             f"(every {session.sample_every_n} call(s)) | "
             f"Timestep: {t_start:.4g} -> {t_end:.4g}"
         )
+    elif len(session.probes) == 0:
+        lines.append("Sampling:    0 hooked patches (lora_strength is 0.0 or no LoRA patches matched model)")
     else:
         lines.append("Sampling:    0 forward calls captured (check Probe -> KSampler -> after_sample wiring!)")
 
@@ -651,7 +740,6 @@ def _build_dynamic_report(
         max_step_rel = max(session.step_mean_rel) if session.step_mean_rel else 0.0
         peak_step = int(np.argmax(session.step_mean_rel)) if max_step_rel > 0 else -1
         bar_len = 16
-        # If there are very many steps (>40), display sampled buckets cleanly
         stride = 1 if num_steps <= 40 else max(1, num_steps // 30)
         for s_idx in range(0, num_steps, stride):
             t_val = session.step_timesteps[s_idx]
@@ -691,11 +779,18 @@ def _build_dynamic_report(
     lines.append("--- Diagnostics & Warnings ---")
     warnings_found = False
 
-    if num_steps == 0:
+    if len(session.probes) == 0:
+        warnings_found = True
+        lines.append(
+            "- No active LoRA patches were hooked. Check that a LoRA is applied to MODEL "
+            "or connected to the Probe's lora pin with non-zero lora_strength."
+        )
+    elif num_steps == 0:
         warnings_found = True
         lines.append(
             "- No diffusion steps were recorded. Ensure the MODEL output from "
-            "Trolljump LoRA Dynamic Probe is connected to your KSampler."
+            "Trolljump LoRA Dynamic Probe is connected to your KSampler, and its LATENT "
+            "output is wired into after_sample."
         )
 
     if session.unmatched_keys:
@@ -726,7 +821,7 @@ class LoRA_Dynamic_Scanner:
         return {
             "required": {
                 "profile_session": ("LORA_PROFILE_SESSION",),
-                "after_sample": (ANY_TYPE,),
+                "after_sample": ("LATENT",),
                 "metric": (
                     list(_DYN_METRIC_MAP.keys()),
                     {"default": "Rel Impact Mean (%)"},
@@ -745,6 +840,7 @@ class LoRA_Dynamic_Scanner:
     RETURN_TYPES = ("HEATMAP_DATA", "IMAGE", "STRING")
     RETURN_NAMES = ("heatmap", "image", "log")
     FUNCTION = "collect_profile"
+    OUTPUT_NODE = True
     CATEGORY = "advanced/loaders/Trolljump"
 
     def collect_profile(
@@ -1019,4 +1115,3 @@ class LoRA_Dynamic_Scanner:
         profile_session.consumed = True
 
         return (heatmap_data, image_tensor, log_text)
-    
