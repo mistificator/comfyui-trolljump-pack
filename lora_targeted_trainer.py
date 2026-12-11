@@ -24,9 +24,11 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 STANDARD_FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _REGISTERED_CK_AUTOGRAD: Set[str] = set()
 
-# Runtime hooks for per-block dequant cache and step micro-profiling (always reset in finally:)
+# Runtime hooks for per-block dequant cache, micro-profiler, and step-1 integrity check (always reset in finally:)
 _ACTIVE_DEQUANT_CACHE: Optional[Dict[int, Tuple[torch.Tensor, Optional[torch.Tensor]]]] = None
 _ACTIVE_PROFILER: Optional["_StepProfiler"] = None
+_ACTIVE_INTEGRITY_CHECK: Optional[Dict[str, Any]] = None
+_FORCE_DEQUANT_FORWARD: bool = False
 
 
 # =============================================================================
@@ -109,6 +111,17 @@ def _prof_inc(name: str, delta: int = 1) -> None:
     prof = _ACTIVE_PROFILER
     if prof is not None and prof.enabled:
         prof.inc(name, delta=delta)
+
+
+def _extract_primary_tensor(obj: Any) -> Optional[torch.Tensor]:
+    """Extracts the first floating-point tensor from a tensor or tuple/list of tensors."""
+    if isinstance(obj, torch.Tensor) and obj.is_floating_point():
+        return obj
+    if isinstance(obj, (tuple, list)):
+        for item in obj:
+            if isinstance(item, torch.Tensor) and item.is_floating_point():
+                return item
+    return None
 
 
 # =============================================================================
@@ -336,11 +349,11 @@ def _de_inference_standard_tensors(module: nn.Module) -> int:
 
 
 # =============================================================================
-# Block Parsing & Architecture Discovery
+# Block Parsing, Resume-Aware Auto-LR & Architecture Discovery
 # =============================================================================
 
 def parse_block_spec(spec: str, total_blocks: int) -> Set[int]:
-    """Parses strings like '8-13', '8..13', '0, 8-13, 20', or 'all' into block indices."""
+    """Parses strings like '8-13', '9-14', '0, 10-15', or 'all' into block indices."""
     text = (spec or "").strip().lower()
     if not text or text == "all":
         return set(range(total_blocks))
@@ -369,6 +382,81 @@ def parse_block_spec(spec: str, total_blocks: int) -> Set[int]:
             except ValueError:
                 continue
     return selected
+
+
+def compute_auto_learning_rate(
+    num_trained_layers: int,
+    full_model_ref_layers: int,
+    start_step: int,
+    steps: int,
+    rank: int,
+    alpha: float,
+    grad_accum: int,
+    optimizer_name: str,
+    lr_scheduler: str,
+    is_resumed: bool,
+) -> Tuple[float, str]:
+    """
+    Computes a burn-safe LoRA learning rate from layer coverage, total virtual step horizon
+    (start_step + steps), LoRA alpha/rank scale, grad_accum, scheduler, optimizer, and resume state.
+    """
+    base_lr = 8.0e-5
+
+    # Scale gently when training a narrow subset of blocks/submodules
+    layer_ratio = float(max(1, full_model_ref_layers)) / float(max(1, num_trained_layers))
+    layer_factor = min(2.20, max(0.80, layer_ratio ** 0.30))
+
+    # Always use TOTAL virtual step horizon (floor=200) so short test/cascade runs never spike LR
+    horizon_steps = max(200, int(start_step) + int(steps))
+    step_factor = min(1.45, max(0.50, (600.0 / float(horizon_steps)) ** 0.35))
+
+    # Compensate for alpha/rank scaling factor
+    lora_scale = max(1e-3, float(alpha) / float(max(1, rank)))
+    scale_factor = min(2.00, max(0.50, (1.0 / lora_scale) ** 0.50))
+
+    # Larger effective batch tolerates slightly higher LR
+    accum_factor = min(2.00, float(max(1, grad_accum)) ** 0.35)
+
+    # Cosine decay averages lower effective LR over the run; inverse_sqrt decays dynamically via start_step
+    sched_factor = 1.20 if lr_scheduler == "cosine" else 1.00
+
+    # Resume / cascade damping:
+    # - For inverse_sqrt & cosine with start_step > 0, _lr_lambda already decays along global step.
+    # - For constant_with_warmup (or resume_lora with start_step == 0), apply smooth monotonic damping.
+    resume_factor = 1.00
+    if is_resumed:
+        if lr_scheduler == "constant_with_warmup":
+            eff_start = int(start_step) if start_step > 0 else 200
+            resume_factor = min(0.85, max(0.35, 1.0 / math.sqrt(1.0 + float(eff_start) / 300.0)))
+        elif start_step == 0:
+            # Resumed LoRA attached without start_step -> apply conservative damping
+            resume_factor = 0.70
+
+    # Factored Adafactor uses RMS-normalized steps and needs higher nominal LR than AdamW
+    opt_factor = 2.50 if optimizer_name == "Adafactor" else 1.00
+
+    raw_lr = (
+        base_lr
+        * layer_factor
+        * step_factor
+        * scale_factor
+        * accum_factor
+        * sched_factor
+        * resume_factor
+        * opt_factor
+    )
+    max_cap = 1.0e-3 if optimizer_name == "Adafactor" else 3.5e-4
+    min_cap = 2.0e-5 if optimizer_name == "Adafactor" else 1.5e-5
+    final_lr = min(max_cap, max(min_cap, raw_lr))
+
+    detail = (
+        f"Auto-LR: {final_lr:.2e} "
+        f"(layers={num_trained_layers}/{full_model_ref_layers} [{layer_factor:.2f}x], "
+        f"horizon={horizon_steps} [{step_factor:.2f}x], scale={lora_scale:.2f} [{scale_factor:.2f}x], "
+        f"accum={grad_accum} [{accum_factor:.2f}x], sched={lr_scheduler} [{sched_factor:.2f}x], "
+        f"resume={'Y' if is_resumed else 'N'} [{resume_factor:.2f}x], opt={optimizer_name} [{opt_factor:.2f}x])"
+    )
+    return final_lr, detail
 
 
 def discover_dit_block_lists(diffusion_model: nn.Module) -> List[Tuple[str, nn.ModuleList]]:
@@ -698,7 +786,8 @@ class QuantSafeFrozenLinearFn(torch.autograd.Function):
 class QuantSafeLoRALinear(nn.Module):
     """
     Wraps a frozen (possibly 4-bit/8-bit quantized) linear module.
-      - Under no_grad (initial checkpoint forward): executes fast native base_module(x) kernel directly.
+      - Under no_grad (initial checkpoint forward): executes fast native base_module(x) kernel directly
+        (unless step-1 integrity check detects a mismatch and sets _FORCE_DEQUANT_FORWARD=True).
       - Under grad (recompute + backward): runs QuantSafeFrozenLinearFn for quant-safe gradients.
       - If trainable=True: attaches fp32 LoRA parameters (lora_down / lora_up) resident on GPU.
     """
@@ -760,15 +849,34 @@ class QuantSafeLoRALinear(nn.Module):
         return True
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        global _FORCE_DEQUANT_FORWARD
+
         if not torch.is_grad_enabled():
-            # Use fast native 4-bit/quantized kernel directly when no_grad is active
             base_out = None
-            if self._native_no_grad_ok:
+            if self._native_no_grad_ok and not _FORCE_DEQUANT_FORWARD:
                 try:
                     base_out = self.base_module(x)
                 except Exception:
                     self._native_no_grad_ok = False
                     base_out = None
+
+                # Step-1 integrity probe: verify native 4-bit forward matches our dequantized linear math
+                ic = _ACTIVE_INTEGRITY_CHECK
+                if base_out is not None and ic is not None and len(ic["dequant_errs"]) < 6:
+                    x_c = x.to(dtype=self.compute_dtype)
+                    w_chk, b_chk = _dequantize_linear_weight(self.base_module, x.device, self.compute_dtype, sample_x=x_c)
+                    dq_out = F.linear(x_c, w_chk, b_chk)
+                    diff_norm = float(torch.linalg.vector_norm((base_out.float() - dq_out.float())).item())
+                    ref_norm = float(torch.linalg.vector_norm(base_out.float()).item()) + 1e-8
+                    rel_err = diff_norm / ref_norm
+                    w_raw = getattr(self.base_module, "weight", None)
+                    layout = getattr(w_raw, "_layout_cls", getattr(w_raw, "layout_type", type(w_raw).__name__))
+                    ic["dequant_errs"].append((self.full_key, rel_err, str(layout)))
+                    if rel_err > 0.03:
+                        _FORCE_DEQUANT_FORWARD = True
+                        base_out = dq_out.to(dtype=x.dtype)
+                    del w_chk, b_chk, dq_out
+
             if base_out is None:
                 x_c = x.to(dtype=self.compute_dtype)
                 t0 = _prof_start()
@@ -788,6 +896,54 @@ class QuantSafeLoRALinear(nn.Module):
             lx = self.dropout(lx)
         lora_out = F.linear(F.linear(lx, self.lora_down), self.lora_up) * self.scale
         return base_out + lora_out.to(dtype=base_out.dtype)
+
+
+@torch.no_grad()
+def _compute_lora_health_stats(lora_wrappers: List[QuantSafeLoRALinear]) -> str:
+    """Computes exact Spectral (max singular value) and RMS norms across trained LoRA layers on CPU."""
+    specs: List[float] = []
+    rmss: List[float] = []
+    for w in lora_wrappers:
+        if w.lora_down is None or w.lora_up is None:
+            continue
+        A = w.lora_down.detach().float().cpu()  # [r, in]
+        B = w.lora_up.detach().float().cpu()    # [out, r]
+        s = abs(float(w.scale))
+        if s == 0.0:
+            specs.append(0.0)
+            rmss.append(0.0)
+            continue
+        gb = B.T @ B
+        ga = A @ A.T
+        frob_sq = float(torch.sum(gb * ga).clamp_min(0.0).item())
+        frob = s * math.sqrt(frob_sq)
+        rms = frob / math.sqrt(float(B.shape[0] * A.shape[1]))
+        rmss.append(rms)
+        try:
+            _, rb = torch.linalg.qr(B, mode="r")
+            _, ra = torch.linalg.qr(A.T, mode="r")
+            s1 = s * float(torch.linalg.svdvals(rb @ ra.T)[0].item())
+        except Exception:
+            s1 = 0.0
+        specs.append(s1)
+
+    if not specs:
+        return "LoRA Health: n/a"
+    max_spec = max(specs)
+    mean_spec = sum(specs) / len(specs)
+    mean_rms = sum(rmss) / len(rmss)
+    if max_spec < 0.25:
+        verdict = "UNDER-TRAINED (weights barely moved)"
+    elif max_spec <= 2.2:
+        verdict = "HEALTHY range"
+    elif max_spec <= 4.0:
+        verdict = "STRONG (check optimal strength around 0.6-0.9)"
+    else:
+        verdict = "OVER-COOKED (may burn at strength 1.0)"
+    return (
+        f"LoRA Health: Spectral max={max_spec:.3f}, mean={mean_spec:.3f} | "
+        f"RMS mean={mean_rms:.5f} | Status: {verdict}"
+    )
 
 
 # =============================================================================
@@ -977,8 +1133,11 @@ def _unflatten_call_args(
 
 class SwappedCheckpointFn(torch.autograd.Function):
     """
-    Deterministic gradient checkpointing with zero-copy CPU<->GPU block swapping
-    and optional per-block dequantization cache during recompute + backward.
+    Deterministic gradient checkpointing with:
+      - In-place mutation shield (clones float inputs before no_grad forward so saved_tensors stay intact).
+      - Zero-copy CPU<->GPU block swapping.
+      - Optional per-block dequantization cache during recompute + backward.
+      - Step-1 recompute integrity verification (catches any forward/backward divergence immediately).
     """
 
     @staticmethod
@@ -1005,8 +1164,16 @@ class SwappedCheckpointFn(torch.autograd.Function):
         ctx.had_cuda = wrapper.gpu_device.type == "cuda" and torch.cuda.is_available()
         ctx.cpu_rng = torch.get_rng_state()
         ctx.cuda_rng = torch.cuda.get_rng_state(wrapper.gpu_device) if ctx.had_cuda else None
+        ctx.fwd_out_ref = None
 
-        args, kwargs = _unflatten_call_args(flat_args, kw_keys, num_pos)
+        # Clone floating-point inputs before calling block under no_grad so in-place ops (e.g. x += ...)
+        # inside the transformer block can NEVER silently corrupt ctx.saved_tensors.
+        safe_flat_args = tuple(
+            val.detach().clone() if (isinstance(val, torch.Tensor) and val.is_floating_point()) else val
+            for val in flat_args
+        )
+        args, kwargs = _unflatten_call_args(safe_flat_args, kw_keys, num_pos)
+
         t_fwd = _prof_start()
         wrapper._to_gpu()
         try:
@@ -1015,6 +1182,19 @@ class SwappedCheckpointFn(torch.autograd.Function):
         finally:
             wrapper._to_cpu()
             _prof_stop("grad_fwd", t_fwd, count=1)
+
+        # Step-1 integrity telemetry: detect in-place input mutation & snapshot forward output for backward comparison
+        ic = _ACTIVE_INTEGRITY_CHECK
+        if ic is not None:
+            for orig_v, safe_v in zip(flat_args, safe_flat_args):
+                if isinstance(orig_v, torch.Tensor) and orig_v.is_floating_point():
+                    if not torch.equal(orig_v, safe_v):
+                        ic["inplace_blocks"].append(wrapper.block_idx)
+                    break
+            prim_out = _extract_primary_tensor(out)
+            if prim_out is not None:
+                ctx.fwd_out_ref = prim_out.detach().float().cpu()
+
         return out
 
     @staticmethod
@@ -1031,7 +1211,7 @@ class SwappedCheckpointFn(torch.autograd.Function):
 
         detached_grad_inputs: Dict[int, torch.Tensor] = {}
         for pos, t in zip(ctx.tensor_positions, saved_tensors):
-            dt = t.detach()
+            dt = t.detach().clone()
             if dt.is_floating_point() and needs_grad[4 + pos]:
                 dt.requires_grad_(True)
                 detached_grad_inputs[pos] = dt
@@ -1057,6 +1237,19 @@ class SwappedCheckpointFn(torch.autograd.Function):
                 t_rec = _prof_start()
                 out = wrapper.block(*args, **kwargs)
                 _prof_stop("bwd_recompute", t_rec, count=1)
+
+                # Step-1 integrity verification: check that recomputed block output matches forward output
+                ic = _ACTIVE_INTEGRITY_CHECK
+                if ic is not None and ctx.fwd_out_ref is not None:
+                    prim_rec = _extract_primary_tensor(out)
+                    if prim_rec is not None:
+                        with torch.no_grad():
+                            rec_cpu = prim_rec.detach().float().cpu()
+                            diff = float(torch.linalg.vector_norm(rec_cpu - ctx.fwd_out_ref).item())
+                            ref_n = float(torch.linalg.vector_norm(ctx.fwd_out_ref).item()) + 1e-8
+                            ic["recompute_errs"].append((wrapper.block_idx, diff / ref_n))
+                            del rec_cpu
+                    ctx.fwd_out_ref = None
 
                 out_tuple = out if isinstance(out, tuple) else (out,)
                 valid_outs = []
@@ -1096,6 +1289,7 @@ class SwappedBlockWrapper(nn.Module):
     def __init__(
         self,
         block: nn.Module,
+        block_idx: int,
         role: str,
         is_first_grad_block: bool,
         swap_to_cpu: bool,
@@ -1105,6 +1299,7 @@ class SwappedBlockWrapper(nn.Module):
     ):
         super().__init__()
         self.block = block
+        self.block_idx = int(block_idx)
         self.role = role
         self.is_first_grad_block = is_first_grad_block
         self.swap_to_cpu = swap_to_cpu
@@ -1394,14 +1589,14 @@ def _index_resume_lora(resume_lora: Optional[Dict[str, torch.Tensor]]) -> Dict[s
 class LoRA_Targeted_Trainer:
     DESCRIPTION = (
         "Targeted low-VRAM LoRA trainer for DiT models (Krea 2, ZIT, FLUX), including 4-bit/8-bit quantized checkpoints.\n"
-        "Trains only the selected transformer block window (e.g. '8-13') while skipping gradients for earlier blocks.\n\n"
+        "Trains only the selected transformer block window (e.g. '9-14' or '8-13') while skipping gradients for earlier blocks.\n\n"
         "Quick Parameter Guide:\n"
-        "- target_blocks: Block indices/ranges to train ('8-13', '9-14', '19-24', or 'all').\n"
+        "- target_blocks: Block indices/ranges to train ('9-14', '8-13', '19-24', or 'all').\n"
         "- start_step & end_step: Virtual step counter for cascading multiple trainer nodes (connect lora -> resume_lora and end_step -> start_step).\n"
-        "- learning_rate: Manual LR (1e-4 is a safe default for 500 steps on 6 blocks; use 5e-5..8e-5 when resuming/fine-tuning).\n"
+        "- learning_rate: Set 0.0 for resume-aware Auto-LR (computes safe LR from trained layer share, total step horizon start_step+steps, rank/alpha, accum & resume state). Set >0 for manual LR.\n"
         "- lr_scheduler: constant_with_warmup (steady), cosine (decays over global steps), inverse_sqrt (schedule-free monotonic decay ideal for cascading).\n"
         "- grad_accum: Virtual batch size via gradient accumulation (1=fastest, 2-4=smoother updates at 0 extra VRAM).\n"
-        "- timestep_shift: Flow Matching noise focus. 1.0=balanced, 2.0-3.0=higher noise (structure/face at 768-1024px+), 1.0-1.5=fine texture/style.\n"
+        "- timestep_shift: Flow Matching noise focus. 1.0=balanced, 1.5-2.0=faces/identity, 2.5-3.0=coarse structure/pose at 1024px+.\n"
         "- use_vram_cache: Uses free GPU headroom for per-block dequantization cache (2x fewer 4-bit unpacks) and extra GPU-resident blocks. Turn Off for strict ~4GB VRAM."
     )
 
@@ -1433,7 +1628,7 @@ class LoRA_Targeted_Trainer:
                     {
                         "default": "8-13",
                         "multiline": False,
-                        "tooltip": "Transformer blocks to train: e.g. '8-13', '9-14', '19-24', or 'all'. Earlier blocks run in no_grad.",
+                        "tooltip": "Transformer blocks to train: e.g. '9-14', '10-15', '8-13', '19-24', or 'all'. Earlier blocks run in no_grad.",
                     },
                 ),
                 "target_submodules": (
@@ -1470,7 +1665,7 @@ class LoRA_Targeted_Trainer:
                         "min": 0,
                         "max": 1000000,
                         "step": 1,
-                        "tooltip": "Virtual starting step index (0 for a fresh run). Connect previous trainer's end_step output here to cascade nodes cleanly (continues sample order, RNG, LR schedule, and step numbering).",
+                        "tooltip": "Virtual starting step index (0 for a fresh run). Connect previous trainer's end_step output here to cascade nodes cleanly (continues sample order, RNG, Auto-LR horizon, LR schedule, and step numbering).",
                     },
                 ),
                 "steps": (
@@ -1486,19 +1681,19 @@ class LoRA_Targeted_Trainer:
                 "learning_rate": (
                     "FLOAT",
                     {
-                        "default": 1e-4,
-                        "min": 1e-6,
+                        "default": 0.0,
+                        "min": 0.0,
                         "max": 1e-2,
                         "step": 1e-5,
                         "round": False,
-                        "tooltip": "Manual learning rate. Safe starting point for 6 blocks / 500 steps: 1e-4 (use 5e-5..8e-5 when resuming/cascading).",
+                        "tooltip": "0.0 = Resume-aware Auto-LR (scales safely from trained layer count, total horizon start_step+steps, rank/alpha, grad_accum & resume state). Set >0 for manual LR.",
                     },
                 ),
                 "lr_scheduler": (
                     ["constant_with_warmup", "cosine", "inverse_sqrt"],
                     {
                         "default": "constant_with_warmup",
-                        "tooltip": "constant_with_warmup = steady LR; cosine = decays over global steps; inverse_sqrt = schedule-free monotonic decay ideal for cascading nodes.",
+                        "tooltip": "constant_with_warmup = steady LR (Auto-LR damps smoothly on resume); cosine = decays over global steps; inverse_sqrt = schedule-free monotonic decay ideal for cascading nodes.",
                     },
                 ),
                 "optimizer": (
@@ -1528,11 +1723,11 @@ class LoRA_Targeted_Trainer:
                 "timestep_shift": (
                     "FLOAT",
                     {
-                        "default": 2.5,
+                        "default": 2.0,
                         "min": 0.5,
                         "max": 6.0,
                         "step": 0.1,
-                        "tooltip": "Flow Matching noise-level bias. 1.0=balanced; 2.0-3.0=focus on higher noise (structure/face at 768-1024px+); 1.0-1.5=fine texture/style.",
+                        "tooltip": "Flow Matching noise-level bias. 1.0=balanced; 1.5-2.0=faces/identity detail; 2.5-3.0=higher noise (coarse structure/pose at 1024px+).",
                     },
                 ),
                 "offload_mode": (
@@ -1617,7 +1812,7 @@ class LoRA_Targeted_Trainer:
         save_dtype: str,
         resume_lora: Optional[Dict[str, torch.Tensor]] = None,
     ):
-        global _ACTIVE_DEQUANT_CACHE, _ACTIVE_PROFILER
+        global _ACTIVE_DEQUANT_CACHE, _ACTIVE_PROFILER, _ACTIVE_INTEGRITY_CHECK, _FORCE_DEQUANT_FORWARD
 
         t_start = time.time()
         log_lines: List[str] = []
@@ -1630,6 +1825,7 @@ class LoRA_Targeted_Trainer:
         start_step = max(0, int(start_step))
         steps = max(1, int(steps))
         end_step = start_step + steps
+        _FORCE_DEQUANT_FORWARD = False
 
         # Seed initialization deterministically with base seed
         random.seed(seed)
@@ -1713,10 +1909,16 @@ class LoRA_Targeted_Trainer:
             torch.cuda.reset_peak_memory_stats(gpu_device)
 
         lat0 = cached_samples[0]["latent"].float()
+        cap0 = cached_samples[0]["caption"]
+        cap0_preview = (cap0[:110] + "...") if len(cap0) > 110 else cap0
+        cond0_t, cond0_meta = caption_cache[cap0]
         _log(
             f"Cached {len(cached_samples)} latents (sample0 shape={tuple(lat0.shape)}, "
             f"mean={lat0.mean().item():+.3f}, std={lat0.std().item():.3f}) "
             f"and {len(unique_captions)} unique captions in CPU RAM."
+        )
+        _log(
+            f"Sample0 caption: '{cap0_preview}' | cond={tuple(cond0_t.shape)}, meta_keys={sorted(cond0_meta.keys())}"
         )
         del lat0
 
@@ -1749,6 +1951,13 @@ class LoRA_Targeted_Trainer:
             f"Detected '{primary_list_name}' ({total_blocks} blocks). "
             f"Training blocks: {sorted(train_block_indices)} | Filter: {target_submodules}"
         )
+
+        # Count reference full-model non-mod linear layers for Auto-LR scaling
+        sample_targets_per_block = sum(
+            1 for _, _, sn, _ in _collect_linear_targets(primary_blocks[min_train_idx])
+            if match_submodule_filter(sn, "attn + mlp (no mod)")
+        )
+        full_model_ref_layers = max(1, sample_targets_per_block * total_blocks)
 
         replaced_linears: List[Tuple[nn.Module, str, nn.Module]] = []
         original_blocks: List[nn.Module] = list(primary_blocks)
@@ -1953,6 +2162,7 @@ class LoRA_Targeted_Trainer:
             for b_idx in range(total_blocks):
                 primary_blocks[b_idx] = SwappedBlockWrapper(
                     block=primary_blocks[b_idx],
+                    block_idx=b_idx,
                     role=roles[b_idx],
                     is_first_grad_block=(b_idx == min_train_idx),
                     swap_to_cpu=swap_flags[b_idx],
@@ -1975,7 +2185,25 @@ class LoRA_Targeted_Trainer:
                 trainable_params.append(w.lora_down)
                 trainable_params.append(w.lora_up)
 
-            effective_lr = float(learning_rate)
+            is_resumed_run = (start_step > 0) or (resumed_count > 0)
+
+            # Resolve resume-aware Auto-LR (when learning_rate == 0.0) or manual LR
+            if learning_rate <= 0.0:
+                effective_lr, auto_lr_desc = compute_auto_learning_rate(
+                    num_trained_layers=len(lora_wrappers),
+                    full_model_ref_layers=full_model_ref_layers,
+                    start_step=start_step,
+                    steps=steps,
+                    rank=rank,
+                    alpha=alpha,
+                    grad_accum=grad_accum,
+                    optimizer_name=optimizer,
+                    lr_scheduler=lr_scheduler,
+                    is_resumed=is_resumed_run,
+                )
+                _log(auto_lr_desc)
+            else:
+                effective_lr = float(learning_rate)
 
             opt_name_used = optimizer
             if optimizer == "AdamW8bit":
@@ -1991,7 +2219,6 @@ class LoRA_Targeted_Trainer:
             else:
                 opt = torch.optim.AdamW(trainable_params, lr=effective_lr, weight_decay=0.01)
 
-            is_resumed_run = (start_step > 0) or (resumed_count > 0)
             warmup_steps = max(3, min(50, int(end_step * 0.05)))
             resume_stabilize_steps = min(5, max(1, steps // 10)) if is_resumed_run else 0
 
@@ -2071,6 +2298,17 @@ class LoRA_Targeted_Trainer:
                 last_sigma_val = 0.0
 
                 for accum_i in range(grad_accum):
+                    # Activate one-time integrity check on local_step == 1, accum_i == 0
+                    run_integrity = (local_step == 1 and accum_i == 0)
+                    if run_integrity:
+                        _ACTIVE_INTEGRITY_CHECK = {
+                            "dequant_errs": [],
+                            "recompute_errs": [],
+                            "inplace_blocks": [],
+                        }
+                    else:
+                        _ACTIVE_INTEGRITY_CHECK = None
+
                     t_prep = profiler.start()
                     # Deterministic global-indexed epoch shuffle -> seamless continuity across cascaded nodes
                     micro_idx = (global_step - 1) * grad_accum + accum_i
@@ -2153,7 +2391,7 @@ class LoRA_Targeted_Trainer:
                                 0.0, apply_total - blocks_delta
                             )
 
-                        if local_step == 1 and accum_i == 0:
+                        if run_integrity:
                             with torch.no_grad():
                                 pred_v = (x_t_f32 - denoised_f32) / sigma_view
                                 tgt_v = (x_t_f32 - x0) / sigma_view
@@ -2171,6 +2409,46 @@ class LoRA_Targeted_Trainer:
                         t_bwd = profiler.start()
                         scaled_loss.backward()
                         profiler.stop("backward", t_bwd, count=1)
+
+                    # Report Step-1 Integrity Check (dequant accuracy, in-place mutation shield, recompute fidelity)
+                    if run_integrity and _ACTIVE_INTEGRITY_CHECK is not None:
+                        ic = _ACTIVE_INTEGRITY_CHECK
+                        _ACTIVE_INTEGRITY_CHECK = None
+                        dq_errs = ic["dequant_errs"]
+                        rec_errs = ic["recompute_errs"]
+                        inp_blks = ic["inplace_blocks"]
+
+                        dq_summary = "n/a"
+                        if dq_errs:
+                            max_dq = max(e[1] for e in dq_errs)
+                            worst_dq = max(dq_errs, key=lambda e: e[1])
+                            dq_summary = f"max={max_dq:.4f} ({worst_dq[2]})"
+                        rec_summary = "n/a"
+                        if rec_errs:
+                            max_rec = max(e[1] for e in rec_errs)
+                            worst_rec = max(rec_errs, key=lambda e: e[1])
+                            rec_summary = f"max={max_rec:.4f} (block {worst_rec[0]})"
+
+                        _log(
+                            f"Step {global_step} integrity: dequant_err={dq_summary} | "
+                            f"recompute_err={rec_summary} | inplace_shielded={len(inp_blks)} blocks"
+                            + (" | FALLBACK: forced dequant forward" if _FORCE_DEQUANT_FORWARD else "")
+                        )
+                        if inp_blks:
+                            _log(
+                                f"  |- Shield prevented in-place tensor corruption in {len(inp_blks)} blocks "
+                                f"(e.g. {inp_blks[:6]})."
+                            )
+                        if dq_errs and max(e[1] for e in dq_errs) > 0.05:
+                            _log(
+                                f"  |- WARNING: High dequant_err ({worst_dq[1]:.4f} on {worst_dq[0]}, "
+                                f"layout={worst_dq[2]}). Quantized linear dequantization differs from native forward!"
+                            )
+                        if rec_errs and max(e[1] for e in rec_errs) > 0.05:
+                            _log(
+                                f"  |- WARNING: High recompute_err ({worst_rec[1]:.4f} on block {worst_rec[0]}). "
+                                f"Forward and backward recompute diverged!"
+                            )
 
                     step_loss_val += float(loss.detach().item()) / float(grad_accum)
                     del x0, noise, x_t_f32, x_t_in, c_kwargs, model_pred, denoised_f32, err, loss, scaled_loss
@@ -2221,8 +2499,10 @@ class LoRA_Targeted_Trainer:
                     )
 
             # -----------------------------------------------------------------
-            # Export Clean LORA_MODEL Dictionary on CPU
+            # Export Clean LORA_MODEL Dictionary on CPU + LoRA Health Report
             # -----------------------------------------------------------------
+            _log(_compute_lora_health_stats(lora_wrappers))
+
             out_dtype_map = {
                 "bf16": torch.bfloat16,
                 "fp16": torch.float16,
@@ -2255,9 +2535,11 @@ class LoRA_Targeted_Trainer:
             return (lora_state_dict, "\n".join(log_lines), int(end_step))
 
         finally:
-            # Always clear runtime caches/profiler and restore model cleanly
+            # Always clear runtime caches/profiler/checks and restore model cleanly
             _ACTIVE_DEQUANT_CACHE = None
             _ACTIVE_PROFILER = None
+            _ACTIVE_INTEGRITY_CHECK = None
+            _FORCE_DEQUANT_FORWARD = False
             model_sampling.calculate_denoised = orig_calc_denoised
             if hasattr(mm, "in_training"):
                 mm.in_training = orig_in_training
