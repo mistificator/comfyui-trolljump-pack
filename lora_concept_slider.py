@@ -15,8 +15,12 @@ except Exception:
     comfy_lora_convert = None
 
 from .model_arch_detector import (
+    ARCH_FLUX1_DEV,
     ARCH_KREA2,
     ARCH_MINIMAX_H3,
+    ARCH_QWEN_IMAGE,
+    ARCH_QWEN_IMAGE_21,
+    ARCH_SD15,
     ARCH_SDXL,
     ARCH_UNKNOWN,
     MODEL_TYPE_CHOICES,
@@ -264,11 +268,14 @@ def _extract_token_ids_from_comfy_tokens(tokens_dict: Any) -> Optional[List[int]
     if not isinstance(tokens_dict, dict) or not tokens_dict:
         return None
     chosen_key = next(iter(tokens_dict.keys()))
-    for pref in ("l", "g", "qwen", "umt5", "t5", "mistral"):
+    for pref in ("t5xxl", "qwen", "umt5", "t5", "mistral", "l", "g"):
         for k in tokens_dict.keys():
             if pref in k.lower():
                 chosen_key = k
                 break
+        else:
+            continue
+        break
 
     chunks = tokens_dict.get(chosen_key)
     if not isinstance(chunks, list) or not chunks:
@@ -289,7 +296,7 @@ def _build_active_token_mask(
     seq_len: int,
     cond_meta: Dict[str, Any],
     tokens_dict: Any,
-    is_sdxl: bool = False,
+    is_clip77: bool = False,
 ) -> torch.Tensor:
     """Returns a 1D boolean mask [seq_len] marking active (non-padding) tokens."""
     attn_mask = cond_meta.get("attention_mask") if isinstance(cond_meta, dict) else None
@@ -306,10 +313,10 @@ def _build_active_token_mask(
     token_ids = _extract_token_ids_from_comfy_tokens(tokens_dict)
     if token_ids is not None and len(token_ids) == seq_len:
         mask = torch.ones((seq_len,), dtype=torch.bool)
-        if is_sdxl and seq_len % 77 == 0:
+        if is_clip77 and seq_len % 77 == 0:
             for start in range(0, seq_len, 77):
                 chunk = token_ids[start : start + 77]
-                mask[start] = False
+                mask[start] = False  # BOS
                 eot_seen = False
                 for offset in range(1, 77):
                     tid = chunk[offset]
@@ -340,7 +347,7 @@ def _build_active_token_mask(
     return torch.ones((seq_len,), dtype=torch.bool)
 
 
-def _encode_prompt_cached(clip: Any, prompt: str, is_sdxl: bool = False) -> Dict[str, Any]:
+def _encode_prompt_cached(clip: Any, prompt: str, is_clip77: bool = False) -> Dict[str, Any]:
     """Encodes a single text prompt on ComfyUI CLIP and returns CPU tensors + active mask."""
     tokens = clip.tokenize(prompt)
     if hasattr(clip, "encode_from_tokens_scheduled"):
@@ -357,7 +364,7 @@ def _encode_prompt_cached(clip: Any, prompt: str, is_sdxl: bool = False) -> Dict
         c_cpu = c_cpu.unsqueeze(0)
 
     seq_len = int(c_cpu.shape[1])
-    active_mask = _build_active_token_mask(seq_len, cond_meta, tokens, is_sdxl=is_sdxl)
+    active_mask = _build_active_token_mask(seq_len, cond_meta, tokens, is_clip77=is_clip77)
 
     meta_cpu: Dict[str, Any] = {}
     for k, v in cond_meta.items():
@@ -400,7 +407,7 @@ def _select_dit_injection_target(
             continue
         for rel_path, lin_mod in collect_linear_layers(child_mod, prefix=child_name):
             low = rel_path.lower()
-            if any(bad in low for bad in ("adaln", "mod", "time_embed", "audio")):
+            if any(bad in low for bad in ("adaln", "mod", "time_embed", "audio", "text_norm", "txt_norm")):
                 continue
             candidates.append((rel_path, lin_mod))
 
@@ -415,6 +422,13 @@ def _select_dit_injection_target(
             target_path, target_mod = mlp_cands[-1]
             return pathway_names, target_path, target_mod
 
+    if arch_info.arch_id == ARCH_QWEN_IMAGE_21:
+        # Prefer txt_in.out_layer (comfy ops Linear; avoids Dynamic VRAM bug on txt_in.text_norm)
+        out_cands = [c for c in candidates if "out_layer" in c[0].lower()]
+        if out_cands:
+            target_path, target_mod = out_cands[-1]
+            return pathway_names, target_path, target_mod
+
     if arch_info.arch_id == ARCH_MINIMAX_H3:
         proj_cands = [c for c in candidates if "refiner" not in c[0].lower()]
         pool = proj_cands if proj_cands else candidates
@@ -422,6 +436,8 @@ def _select_dit_injection_target(
         target_path, target_mod = (bias_cands[-1] if bias_cands else pool[-1])
         return pathway_names, target_path, target_mod
 
+    # Default: final projection layer (Z Image -> cap_embedder.1, Wan -> text_embedding.2,
+    # Flux.1/2 -> txt_in, Qwen Image v1 -> txt_in)
     target_path, target_mod = candidates[-1]
     return pathway_names, target_path, target_mod
 
@@ -454,7 +470,6 @@ def _evict_model_from_vram(model_patcher: Any, base_model: Any, log_fn=None) -> 
                 if log_fn:
                     log_fn(f"Notice: model_unload warning ({e})")
 
-    # Safety unpatch in case the passed patcher itself still holds active backup tensors
     if model_patcher is not None and hasattr(model_patcher, "unpatch_model"):
         try:
             offload_dev = getattr(model_patcher, "offload_device", torch.device("cpu"))
@@ -504,11 +519,13 @@ def _extract_pathway_activations(
     _evict_model_from_vram(model_patcher, base_model, log_fn=log_fn)
     offload_device = getattr(model_patcher, "offload_device", torch.device("cpu"))
 
-    compute_dtype = (
-        torch.bfloat16
-        if (gpu_device.type == "cuda" and torch.cuda.is_bf16_supported())
-        else torch.float16
-    )
+    if gpu_device.type == "cuda" and torch.cuda.is_bf16_supported():
+        compute_dtype = torch.bfloat16
+    elif arch_info.arch_id == ARCH_MINIMAX_H3:
+        # MiniMax H3 condition_proj activations reach ~96k and overflow fp16
+        compute_dtype = torch.float32
+    else:
+        compute_dtype = torch.float16
 
     captured: Dict[str, Optional[torch.Tensor]] = {"x_in": None, "y_out": None}
 
@@ -522,13 +539,26 @@ def _extract_pathway_activations(
 
     results: Dict[str, Dict[str, torch.Tensor]] = {}
 
-    # Skip direct call for Krea 2 because txtfusion requires 4D unpacking performed in SingleStreamDiT.forward
+    # Skip direct call for Krea 2 because txtfusion requires 4D unpacking in SingleStreamDiT.forward
     try_direct = (arch_info.arch_id != ARCH_KREA2)
     path_a_ok = False
     path_a_err = "skipped for Krea 2 multi-layer unpacking"
 
     if try_direct:
-        pathway_mods = [getattr(dm, n) for n in pathway_names if hasattr(dm, n)]
+        use_minimax_preprocess = (
+            arch_info.arch_id == ARCH_MINIMAX_H3
+            and "token_refiner" in target_path
+            and hasattr(dm, "preprocess_text_embeds")
+        )
+        if use_minimax_preprocess:
+            pathway_mods = [
+                getattr(dm, n)
+                for n in ("condition_proj", "token_refiner")
+                if hasattr(dm, n)
+            ]
+        else:
+            pathway_mods = [getattr(dm, n) for n in pathway_names if hasattr(dm, n)]
+
         hook_handle = target_mod.register_forward_hook(_capture_hook)
         path_a_ok = True
         try:
@@ -540,9 +570,20 @@ def _extract_pathway_activations(
                     captured["x_in"] = None
                     captured["y_out"] = None
                     h = enc["cond"].to(device=gpu_device, dtype=compute_dtype)
-                    for m in pathway_mods:
-                        out = m(h)
-                        h = out[0] if isinstance(out, tuple) else out
+                    if use_minimax_preprocess:
+                        _ = dm.preprocess_text_embeds(h)
+                    else:
+                        for m in pathway_mods:
+                            if not getattr(m, "comfy_cast_weights", False):
+                                w_m = getattr(m, "weight", None)
+                                if (
+                                    isinstance(w_m, torch.Tensor)
+                                    and w_m.dtype in (torch.float32, torch.bfloat16, torch.float16)
+                                    and h.dtype != w_m.dtype
+                                ):
+                                    h = h.to(dtype=w_m.dtype)
+                            out = m(h)
+                            h = out[0] if isinstance(out, tuple) else out
                     if captured["x_in"] is None or captured["y_out"] is None:
                         raise RuntimeError(f"Hook on '{target_path}' did not fire during direct pathway call.")
                     results[prompt] = {
@@ -576,7 +617,14 @@ def _extract_pathway_activations(
         _capture_hook(module, inp, out)
         raise _EarlyCaptureExit()
 
-    block_set = {arch_info.block_list_name, "blocks", "layers", "double_blocks", "single_blocks"}
+    block_set = {
+        arch_info.block_list_name,
+        "blocks",
+        "layers",
+        "transformer_blocks",
+        "double_blocks",
+        "single_blocks",
+    }
     moved_children: List[nn.Module] = []
     for cname, cmod in dm.named_children():
         if cname in block_set:
@@ -586,10 +634,18 @@ def _extract_pathway_activations(
 
     latent_fmt = getattr(base_model, "latent_format", None)
     latent_ch = int(getattr(latent_fmt, "latent_channels", 16))
-    if arch_info.is_video:
-        dummy_x = torch.zeros((1, latent_ch, 1, 4, 4), device=gpu_device, dtype=compute_dtype)
-    else:
-        dummy_x = torch.zeros((1, latent_ch, 8, 8), device=gpu_device, dtype=compute_dtype)
+    prefers_5d = arch_info.is_video or arch_info.arch_id in (ARCH_QWEN_IMAGE, ARCH_QWEN_IMAGE_21)
+    dummy_candidates = (
+        [
+            torch.zeros((1, latent_ch, 1, 8, 8), device=gpu_device, dtype=compute_dtype),
+            torch.zeros((1, latent_ch, 8, 8), device=gpu_device, dtype=compute_dtype),
+        ]
+        if prefers_5d
+        else [
+            torch.zeros((1, latent_ch, 8, 8), device=gpu_device, dtype=compute_dtype),
+            torch.zeros((1, latent_ch, 1, 8, 8), device=gpu_device, dtype=compute_dtype),
+        ]
+    )
     dummy_t = torch.tensor([0.5], device=gpu_device, dtype=torch.float32)
 
     hook_handle = target_mod.register_forward_hook(_early_exit_hook)
@@ -598,51 +654,64 @@ def _extract_pathway_activations(
             for prompt, enc in encoded_items.items():
                 captured["x_in"] = None
                 captured["y_out"] = None
-                cond_dict: Dict[str, Any] = {
-                    "cross_attn": enc["cond"].to(device=gpu_device, dtype=compute_dtype),
-                    "noise": dummy_x,
-                }
-                for k, v in enc["meta"].items():
-                    if k not in ("start_percent", "end_percent"):
-                        cond_dict[k] = _move_cond_tree(v, gpu_device, compute_dtype)
+                last_err: Optional[Exception] = None
 
-                c_kwargs: Dict[str, Any] = {}
-                if hasattr(base_model, "extra_conds"):
+                for dummy_x in dummy_candidates:
+                    cond_dict: Dict[str, Any] = {
+                        "cross_attn": enc["cond"].to(device=gpu_device, dtype=compute_dtype),
+                        "noise": dummy_x,
+                        "device": gpu_device,
+                    }
+                    for k, v in enc["meta"].items():
+                        if k not in ("start_percent", "end_percent"):
+                            cond_dict[k] = _move_cond_tree(v, gpu_device, compute_dtype)
+
+                    c_kwargs: Dict[str, Any] = {}
                     try:
-                        processed = base_model.extra_conds(**cond_dict)
-                        for k, v in processed.items():
-                            if hasattr(v, "process_cond"):
-                                try:
-                                    v = v.process_cond(batch_size=1, device=gpu_device)
-                                except TypeError:
-                                    v = v.process_cond(batch_size=1)
-                            if hasattr(v, "concat") and hasattr(v, "cond"):
-                                val = v.concat([v.cond])
-                            elif hasattr(v, "cond"):
-                                val = v.cond
-                            else:
-                                val = v
-                            if k == "c_crossattn" and isinstance(val, list) and len(val) == 1:
-                                val = val[0]
-                            c_kwargs[k] = _move_cond_tree(val, gpu_device, compute_dtype)
-                    except Exception:
-                        c_kwargs = {}
-                if "c_crossattn" not in c_kwargs:
-                    c_kwargs["c_crossattn"] = cond_dict["cross_attn"]
+                        if hasattr(base_model, "extra_conds"):
+                            try:
+                                processed = base_model.extra_conds(**cond_dict)
+                                for k, v in processed.items():
+                                    if hasattr(v, "process_cond"):
+                                        try:
+                                            v = v.process_cond(batch_size=1, device=gpu_device)
+                                        except TypeError:
+                                            v = v.process_cond(batch_size=1)
+                                    if hasattr(v, "concat") and hasattr(v, "cond"):
+                                        val = v.concat([v.cond])
+                                    elif hasattr(v, "cond"):
+                                        val = v.cond
+                                    else:
+                                        val = v
+                                    if k == "c_crossattn" and isinstance(val, list) and len(val) == 1:
+                                        val = val[0]
+                                    c_kwargs[k] = _move_cond_tree(val, gpu_device, compute_dtype)
+                            except _EarlyCaptureExit:
+                                raise
+                            except Exception:
+                                c_kwargs = {}
+                        if "c_crossattn" not in c_kwargs:
+                            c_kwargs["c_crossattn"] = cond_dict["cross_attn"]
 
-                try:
-                    base_model.apply_model(
-                        dummy_x,
-                        dummy_t,
-                        transformer_options={"cond_or_uncond": [0], "sigmas": dummy_t},
-                        **c_kwargs,
-                    )
-                except _EarlyCaptureExit:
-                    pass
+                        base_model.apply_model(
+                            dummy_x,
+                            dummy_t,
+                            transformer_options={"cond_or_uncond": [0], "sigmas": dummy_t},
+                            **c_kwargs,
+                        )
+                    except _EarlyCaptureExit:
+                        break
+                    except Exception as e:
+                        last_err = e
+                        continue
+
+                    if captured["x_in"] is not None and captured["y_out"] is not None:
+                        break
 
                 if captured["x_in"] is None or captured["y_out"] is None:
                     raise RuntimeError(
-                        f"Early-exit hook on '{target_path}' did not fire during apply_model."
+                        f"Early-exit hook on '{target_path}' did not fire during apply_model"
+                        + (f" ({last_err})" if last_err else ".")
                     )
                 results[prompt] = {
                     "x_in": captured["x_in"],
@@ -729,10 +798,8 @@ def _compute_contrastive_direction(
 
     ref_safe = max(1e-6, float(norm_reference))
     if calibration_mode == "natural_diff":
-        # clean ~= (pos - neg); 0.5 * clean moves from neutral midpoint to positive pole at strength 1.0
         delta_final = clean * (0.5 * float(strength_calibration))
     else:
-        # relative_norm: strength_calibration=1.0 -> 15% of mean active token L2 norm
         target_norm = 0.15 * float(strength_calibration) * ref_safe
         delta_final = clean * (target_norm / clean_norm)
 
@@ -831,10 +898,11 @@ def _fit_ridge_constant_probe(
 
 
 # =============================================================================
-# SDXL Exact Value-Pathway & Label-Embedding Builder
+# Flux.1 Dev Pooled CLIP-L vector_in Steering Helper
 # =============================================================================
 
-def _build_sdxl_slider(
+def _build_flux1_vector_in_patch(
+    model_patcher: Any,
     dm: nn.Module,
     encoded_items: Dict[str, Dict[str, Any]],
     contrastive_pairs: List[Tuple[str, str]],
@@ -843,11 +911,144 @@ def _build_sdxl_slider(
     calibration_mode: str,
     strength_calibration: float,
     injection_mode: str,
-    sdxl_scope: str,
+    gpu_device: torch.device,
+    export_dtype: torch.dtype,
+    log_fn,
+) -> Dict[str, torch.Tensor]:
+    """
+    Steers Flux.1 Dev's CLIP-L pooled pathway (`vector_in.out_layer`) in addition to `txt_in`.
+    Because `vector_in` drives global AdaLN modulation across all 57 blocks, adding its
+    natural contrastive delta significantly improves lighting/style/aesthetic sliders.
+    """
+    vec_mod = getattr(dm, "vector_in", None)
+    if vec_mod is None or isinstance(vec_mod, nn.Identity):
+        return {}
+
+    vec_linears = collect_linear_layers(vec_mod, prefix="vector_in")
+    if not vec_linears:
+        return {}
+    if not all(enc.get("pooled") is not None for enc in encoded_items.values()):
+        return {}
+
+    target_path, target_lin = vec_linears[-1]
+    offload_device = getattr(model_patcher, "offload_device", torch.device("cpu"))
+    compute_dtype = (
+        torch.bfloat16
+        if (gpu_device.type == "cuda" and torch.cuda.is_bf16_supported())
+        else torch.float16
+    )
+
+    captured: Dict[str, Optional[torch.Tensor]] = {"x_in": None, "y_out": None}
+
+    def _hook(module, inp, out):
+        x = inp[0] if isinstance(inp, tuple) and len(inp) > 0 else inp
+        y = out[0] if isinstance(out, tuple) and len(out) > 0 else out
+        if isinstance(x, torch.Tensor):
+            captured["x_in"] = x.detach().to(device="cpu", dtype=torch.float32)
+        if isinstance(y, torch.Tensor):
+            captured["y_out"] = y.detach().to(device="cpu", dtype=torch.float32)
+
+    pooled_y: Dict[str, torch.Tensor] = {}
+    x_in_groups: List[torch.Tensor] = []
+    y_norms: List[float] = []
+
+    handle = target_lin.register_forward_hook(_hook)
+    try:
+        vec_mod.to(device=gpu_device)
+        with torch.no_grad():
+            for prompt, enc in encoded_items.items():
+                captured["x_in"] = None
+                captured["y_out"] = None
+                p_in = enc["pooled"].to(device=gpu_device, dtype=compute_dtype)
+                if p_in.ndim == 1:
+                    p_in = p_in.unsqueeze(0)
+                _ = vec_mod(p_in)
+                if captured["y_out"] is None or captured["x_in"] is None:
+                    return {}
+                yv = captured["y_out"].reshape(-1)
+                xv = captured["x_in"].reshape(1, -1)
+                pooled_y[prompt] = yv
+                x_in_groups.append(xv)
+                y_norms.append(float(yv.norm().item()))
+    except Exception as e:
+        log_fn(f"Skipping Flux.1 Dev vector_in steering ({e}).")
+        return {}
+    finally:
+        handle.remove()
+        try:
+            vec_mod.to(device=offload_device)
+        except Exception:
+            pass
+        mm.soft_empty_cache()
+
+    y_pair_vecs = [(pooled_y[a], pooled_y[b]) for a, b in contrastive_pairs]
+    y_debias_vecs = [(pooled_y[a], pooled_y[b]) for a, b in debias_pairs if a in pooled_y and b in pooled_y]
+    y_ref_norm = sum(y_norms) / max(1, len(y_norms))
+
+    try:
+        delta_vec, v_stats = _compute_contrastive_direction(
+            pair_vecs=y_pair_vecs,
+            debias_pair_vecs=y_debias_vecs,
+            debias_components=debias_components,
+            norm_reference=y_ref_norm,
+            calibration_mode=calibration_mode,
+            strength_calibration=strength_calibration,
+        )
+    except Exception as e:
+        log_fn(f"Skipping Flux.1 Dev vector_in steering ({e}).")
+        return {}
+
+    has_bias = getattr(target_lin, "bias", None) is not None
+    use_diff_b = (injection_mode == "diff_b") or (injection_mode == "auto" and has_bias)
+
+    patch: Dict[str, torch.Tensor] = {}
+    if use_diff_b and has_bias:
+        prefix = _find_working_key_prefix(model_patcher, target_path, delta_vec, is_diff_b=True)
+        if prefix is not None:
+            patch[f"{prefix}.diff_b"] = delta_vec.to(device="cpu", dtype=export_dtype).contiguous()
+            log_fn(
+                f"Flux.1 Dev pooled stream: injected '{prefix}.diff_b' "
+                f"(consistency={v_stats['consistency']:.3f}, delta={v_stats['final_norm']:.3f})"
+            )
+            return patch
+
+    prefix = _find_working_key_prefix(model_patcher, target_path, delta_vec, is_diff_b=False)
+    if prefix is not None:
+        a_probe, _ = _fit_ridge_constant_probe(x_in_groups)
+        patch[f"{prefix}.lora_down.weight"] = a_probe.unsqueeze(0).to(device="cpu", dtype=export_dtype).contiguous()
+        patch[f"{prefix}.lora_up.weight"] = delta_vec.unsqueeze(1).to(device="cpu", dtype=export_dtype).contiguous()
+        patch[f"{prefix}.alpha"] = torch.tensor(1.0, dtype=torch.float32)
+        log_fn(
+            f"Flux.1 Dev pooled stream: injected Rank-1 '{prefix}' "
+            f"(consistency={v_stats['consistency']:.3f}, delta={v_stats['final_norm']:.3f})"
+        )
+    return patch
+
+
+# =============================================================================
+# Unified UNet Builder (SDXL / Pony / Illustrious + SD 1.5)
+# =============================================================================
+
+def _build_unet_slider(
+    dm: nn.Module,
+    arch_info: ModelArchInfo,
+    encoded_items: Dict[str, Dict[str, Any]],
+    contrastive_pairs: List[Tuple[str, str]],
+    debias_pairs: List[Tuple[str, str]],
+    debias_components: int,
+    calibration_mode: str,
+    strength_calibration: float,
+    injection_mode: str,
+    unet_scope: str,
     export_dtype: torch.dtype,
     log_fn,
 ) -> Tuple[Dict[str, torch.Tensor], Dict[str, float]]:
-    """Constructs an UNet-only SDXL slider using exact Value-identity or Rank-1 Pseudo-Bias on attn2."""
+    """
+    Constructs an UNet-only slider for SDXL (Pony/Illustrious) and SD 1.5 using:
+      - Exact cross-attention Value-identity: delta_b_out = W_out @ (W_v @ delta_c) -> attn2.to_out.0.diff_b
+        (or Rank-1 Pseudo-Bias on attn2.to_v if injection_mode == 'rank1_pseudo_bias')
+      - On SDXL only: exact pooled CLIP-G slice shift -> label_emb.0.0.diff_b
+    """
     pooled_c: Dict[str, torch.Tensor] = {}
     active_c_groups: List[torch.Tensor] = []
     c_norms: List[float] = []
@@ -880,7 +1081,13 @@ def _build_sdxl_slider(
     )
 
     delta_p: Optional[torch.Tensor] = None
-    if sdxl_scope == "all_attn2_and_label" and len(pooled_p) == len(encoded_items):
+    allow_label_emb = (
+        arch_info.arch_id == ARCH_SDXL
+        and unet_scope == "all_attn2_and_label"
+        and hasattr(dm, "label_emb")
+        and len(pooled_p) == len(encoded_items)
+    )
+    if allow_label_emb:
         p_pair_vecs = [(pooled_p[a], pooled_p[b]) for a, b in contrastive_pairs]
         p_debias_vecs = [(pooled_p[a], pooled_p[b]) for a, b in debias_pairs if a in pooled_p and b in pooled_p]
         p_ref_norm = sum(p_norms) / max(1, len(p_norms))
@@ -910,7 +1117,7 @@ def _build_sdxl_slider(
     for mod_name, mod in dm.named_modules():
         if not mod_name.endswith(".attn2"):
             continue
-        if sdxl_scope == "mid_and_out_only" and mod_name.startswith("input_blocks."):
+        if unet_scope == "mid_and_out_only" and mod_name.startswith("input_blocks."):
             continue
 
         to_v = getattr(mod, "to_v", None)
@@ -958,13 +1165,15 @@ def _build_sdxl_slider(
                 label_patched = True
 
     if not lora_dict:
-        raise RuntimeError("SDXL slider builder produced 0 tensors (no matching attn2 layers found).")
+        raise RuntimeError(
+            f"{arch_info.display_name} slider builder produced 0 tensors (no matching attn2 layers found)."
+        )
 
     log_fn(
-        f"SDXL UNet slider built: {attn2_count} attn2 layers "
+        f"{arch_info.display_name} UNet slider built: {attn2_count} attn2 layers "
         f"({'Rank-1 to_v' if use_rank1_v else 'Value-identity to_out.0.diff_b'})"
         + (" + label_emb.0.0.diff_b" if label_patched else "")
-        + f" | scope={sdxl_scope}"
+        + f" | scope={unet_scope}"
     )
     return lora_dict, stats
 
@@ -1091,12 +1300,12 @@ class LoRA_Concept_Slider:
         )
 
         # 3. Encode all unique prompts with CLIP -> CPU cache
-        is_sdxl = (arch_info.arch_id == ARCH_SDXL)
+        is_unet = arch_info.arch_id in (ARCH_SDXL, ARCH_SD15)
         encoded_items: Dict[str, Dict[str, Any]] = {}
         with torch.no_grad():
             for prompt in unique_prompts:
                 mm.throw_exception_if_processing_interrupted()
-                encoded_items[prompt] = _encode_prompt_cached(clip, prompt, is_sdxl=is_sdxl)
+                encoded_items[prompt] = _encode_prompt_cached(clip, prompt, is_clip77=is_unet)
 
         dtype_map = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}
         export_dtype = dtype_map.get(save_dtype, torch.float32)
@@ -1105,10 +1314,11 @@ class LoRA_Concept_Slider:
         lora_dict: Dict[str, torch.Tensor] = {}
         stats: Dict[str, float] = {}
 
-        if is_sdxl:
+        if is_unet:
             _evict_model_from_vram(model, base_model, log_fn=_log)
-            lora_dict, stats = _build_sdxl_slider(
+            lora_dict, stats = _build_unet_slider(
                 dm=dm,
+                arch_info=arch_info,
                 encoded_items=encoded_items,
                 contrastive_pairs=c_pairs,
                 debias_pairs=d_pairs,
@@ -1116,7 +1326,7 @@ class LoRA_Concept_Slider:
                 calibration_mode=calibration_mode,
                 strength_calibration=strength_calibration,
                 injection_mode=injection_mode,
-                sdxl_scope=sdxl_scope,
+                unet_scope=sdxl_scope,
                 export_dtype=export_dtype,
                 log_fn=_log,
             )
@@ -1169,7 +1379,6 @@ class LoRA_Concept_Slider:
             )
             stats["base_bias_norm"] = bias_norm_val
 
-            # Resolve effective injection mode & verify key compatibility with ComfyUI
             effective_mode = injection_mode
             if effective_mode == "auto":
                 effective_mode = "diff_b" if has_bias else "rank1_pseudo_bias"
@@ -1212,6 +1421,24 @@ class LoRA_Concept_Slider:
                     f"probe_val={probe_stats['probe_val_mean']:.3f} +/- {probe_stats['probe_val_std']:.3f}"
                 )
 
+            # Flux.1 Dev: also steer CLIP-L pooled vector_in.out_layer when pooled_output is available
+            if arch_info.arch_id == ARCH_FLUX1_DEV:
+                vec_patch = _build_flux1_vector_in_patch(
+                    model_patcher=model,
+                    dm=dm,
+                    encoded_items=encoded_items,
+                    contrastive_pairs=c_pairs,
+                    debias_pairs=d_pairs,
+                    debias_components=debias_components,
+                    calibration_mode=calibration_mode,
+                    strength_calibration=strength_calibration,
+                    injection_mode=injection_mode,
+                    gpu_device=gpu_device,
+                    export_dtype=export_dtype,
+                    log_fn=_log,
+                )
+                lora_dict.update(vec_patch)
+
         # 5. Live ComfyUI binding verification & detailed diagnostics
         bind = _verify_comfy_lora_binding(model, lora_dict)
         _log(
@@ -1245,6 +1472,8 @@ class LoRA_Concept_Slider:
 
         if arch_info.arch_id == ARCH_MINIMAX_H3:
             _log("MiniMax H3 note: keep audio descriptions identical in contrastive pairs to avoid audio drift.")
+        elif arch_info.arch_id == ARCH_QWEN_IMAGE_21:
+            _log("Qwen Image 2.1 note: steering targets txt_in.out_layer (avoids Dynamic VRAM drop on txt_in.text_norm).")
 
         _log(
             f"Done in {elapsed:.2f}s | Exported {len(lora_dict)} tensors "
