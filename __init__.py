@@ -16,6 +16,7 @@ from .lora_stack_scanner    import LoRA_Stack_Scanner
 from .lora_token_probe      import LoRA_Token_Probe
 from .lora_targeted_trainer import LoRA_Targeted_Trainer
 from .lora_concept_slider   import LoRA_Concept_Slider
+from .model_rope_speed      import Model_RoPE_Speed
 
 NODE_CLASS_MAPPINGS = {
     "LoRA_Block_Switch":    LoRA_Block_Switch,
@@ -39,6 +40,7 @@ NODE_CLASS_MAPPINGS = {
     "LoRA_Token_Probe":     LoRA_Token_Probe,
     "LoRA_Targeted_Trainer":LoRA_Targeted_Trainer,
     "LoRA_Concept_Slider":  LoRA_Concept_Slider,
+    "Model_RoPE_Speed":     Model_RoPE_Speed,
 }
 
 
@@ -64,6 +66,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "LoRA_Token_Probe":     "Trolljump LoRA Token Probe",
     "LoRA_Targeted_Trainer":"Trolljump Targeted LoRA Trainer",
     "LoRA_Concept_Slider":  "Trolljump Concept Slider Generator",
+    "Model_RoPE_Speed":     "Trolljump Temporal RoPE Speed",
 }
 
 WEB_DIRECTORY = "./web"

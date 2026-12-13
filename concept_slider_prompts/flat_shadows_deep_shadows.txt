@@ -1,0 +1,15 @@
+# Contrastive pairs
+Close-up portrait of a young woman in a linen shirt in a studio, even diffused overcast lighting, soft gentle illumination, low tonal contrast || Close-up portrait of a young woman in a linen shirt in a studio, harsh directional spotlight lighting, deep crisp chiaroscuro shadows, high tonal contrast
+Medium shot of an elderly carpenter in a wooden workshop, flat ambient daylight, smooth uniform fill light, subtle gentle shading || Medium shot of an elderly carpenter in a wooden workshop, strong narrow side light, heavy dramatic shadow falloff, stark crisp shading
+Minimalist living room with a leather sofa and potted plant, uniform soft window light, bright airy even atmosphere, balanced gentle exposure || Minimalist living room with a leather sofa and potted plant, sharp diagonal sunbeam light, dark moody shadowed corners, intense highlight contrast
+Narrow European cobblestone street with brick cafes and bicycles, overcast hazy sky lighting, soft flat illumination, even smooth midtones || Narrow European cobblestone street with brick cafes and bicycles, low angled sun lighting, long crisp dark shadows, blazing bright highlights
+Ceramic vase with white lilies and pears on a wooden table, large softbox studio lighting, smooth delicate shading, muted low contrast || Ceramic vase with white lilies and pears on a wooden table, single narrow beam lighting, razor-sharp black shadows, bold chiaroscuro contrast
+Brutalist concrete museum facade with geometric balconies, uniform cloudy daylight, flat even surface tones, gentle soft depth || Brutalist concrete museum facade with geometric balconies, fierce direct sunlight, stark geometric black shadows, extreme sculptural contrast
+Full-body photograph of a grey wolf standing on mossy rocks, diffused misty forest light, soft even fur illumination, subtle flat shading || Full-body photograph of a grey wolf standing on mossy rocks, piercing backlit rim light, deep dark shadow silhouettes, dramatic lighting contrast
+Vintage silver sports car parked on an empty asphalt lot, overcast diffused sky light, smooth soft body reflections, gentle low contrast || Vintage silver sports car parked on an empty asphalt lot, harsh overhead beam light, sharp specular glare highlights, deep pitch-black shadows
+Wide view of rocky mountain cliffs overlooking a calm lake, flat uniform grey daylight, soft even atmospheric light, muted low contrast || Wide view of rocky mountain cliffs overlooking a calm lake, dramatic storm-break sunrays, deep brooding cliff shadows, intense light contrast
+Weathered iron helmet resting on a stone pedestal, soft wrap-around studio light, even matte metallic sheen, smooth shadow transitions || Weathered iron helmet resting on a stone pedestal, hard pinpoint spotlight, brilliant metallic glint highlights, abrupt dark shadow edges
+
+# Debias pairs
+A sunlit city park at noon, bright midday || A dark city park at midnight, deep night
+A vibrant full-color photograph of a flower market || A monochrome black and white photograph of a flower market

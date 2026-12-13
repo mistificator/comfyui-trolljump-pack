@@ -1,0 +1,17 @@
+# Format: negative_pole (exposed mechanical robot) || positive_pole (sexy synthetic-skin android)
+Exposed mechanical robot with visible joints, open torso panels, and internal gears, standing in a neutral studio || Alluring female android with smooth synthetic skin, sculpted curves, and neat metallic inlays, standing in a neutral studio
+Skeletal industrial robot with raw metal hinges, open hull plates, and tangled internal wiring, waist-up portrait || Sensual humanoid android with flawless synthetic skin, sleek feminine figure, and delicate chrome accents, waist-up portrait
+Bulky mechanical robot with exposed hydraulic pistons, open arm panels, and visible internal servos, sitting on a metal stool || Seductive feminine android with soft synthetic skin, graceful hourglass silhouette, and subtle metallic seam lines, sitting on a metal stool
+Open-frame mechanical robot with articulated steel joints, missing outer casing, and complex inner machinery, close-up portrait || Attractive female gynoid with lifelike synthetic skin, alluring facial features, and sleek brushed metal cheek accents, close-up portrait
+Industrial humanoid robot with exposed shoulder joints, hinged open chest plates, and visible mechanical coils, full-body shot || Sexy humanoid android with smooth synthetic skin, curvaceous athletic body, and neat polished titanium inlays, full-body shot
+Raw mechanical robot with visible mechanical knees, open leg panels, and exposed internal actuators, walking in a minimalist corridor || Glamorous female android with seamless synthetic skin, slender sculpted legs, and fine metallic panel lines, walking in a minimalist corridor
+Heavy mechanical robot with exposed neck pistons, open head plates, and visible internal circuit boards, side profile portrait || Alluring female android with realistic synthetic skin, elegant neck curve, and neat silver metallic ear inlays, side profile portrait
+Unfinished mechanical robot with open chassis panels, exposed copper cables, and bare articulated metal joints, in a clean sci-fi lab || Sensual female android with supple synthetic skin, shapely alluring silhouette, and refined metallic collarbone accents, in a clean sci-fi lab
+Articulated mechanical robot with visible ball-and-socket joints, open back panels, and exposed internal gears, three-quarter view || Provocative female android with smooth synthetic skin, sculpted back curves, and sleek minimalist metal spine inlays, three-quarter view
+Exposed steel robot with open forearm panels, visible hydraulic rods, and intricate inner mechanisms, holding a glass sphere || Captivating female android with soft synthetic skin, delicate feminine hands, and neat metallic knuckle accents, holding a glass sphere
+Raw industrial robot with bare mechanical ribs, open torso casing, and exposed spinning internal machinery, under soft daylight || Sexy humanoid gynoid with flawless synthetic skin, alluring sculpted torso, and subtle polished-chrome trim accents, under soft daylight
+Complex mechanical robot with exposed elbow hinges, open armor panels, and visible internal tubing, standing by a window || Alluring female android with smooth synthetic skin, graceful sensual posture, and sleek polished metal shoulder inlays, standing by a window
+
+# Debias
+A rusty grimy abandoned workshop floor with industrial debris || A spotless luxury modern interior with glossy clean surfaces
+Dim harsh industrial lighting with heavy dark shadows || Bright glossy beauty studio lighting with soft flattering glow

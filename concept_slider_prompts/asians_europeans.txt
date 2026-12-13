@@ -1,0 +1,22 @@
+# Format: negative_pole (European) || positive_pole (East Asian)
+# Format: negative_pole (East Asian) || positive_pole (European)
+Close-up studio portrait of a 28-year-old East Asian woman in a white cotton shirt || Close-up studio portrait of a 28-year-old European woman in a white cotton shirt
+Medium outdoor portrait of a 65-year-old East Asian man in a wool sweater || Medium outdoor portrait of a 65-year-old Caucasian man in a wool sweater
+Editorial headshot of a 32-year-old Korean male model in a black turtleneck against a gray backdrop || Editorial headshot of a 32-year-old German male model in a black turtleneck against a gray backdrop
+Close-up beauty portrait of a 30-year-old Japanese woman with slicked-back hair || Close-up beauty portrait of a 30-year-old Swedish woman with slicked-back hair
+Candid street portrait of a 27-year-old Chinese man in a denim jacket || Candid street portrait of a 27-year-old British man in a denim jacket
+Studio portrait of a 35-year-old Korean woman in beige linen clothing || Studio portrait of a 35-year-old French woman in beige linen clothing
+Close-up profile portrait of a 29-year-old Japanese athlete under soft studio light || Close-up profile portrait of a 29-year-old Dutch athlete under soft studio light
+Waist-up portrait of a 38-year-old Chinese woman in a minimalist interior by a window || Waist-up portrait of a 38-year-old Polish woman in a minimalist interior by a window
+Close-up portrait of a 42-year-old Japanese man with short hair against a neutral background || Close-up portrait of a 42-year-old Italian man with short hair against a neutral background
+Fashion portrait of a 31-year-old East Asian woman in a gray blazer || Fashion portrait of a 31-year-old Western European woman in a gray blazer
+Natural light portrait of a 34-year-old East Asian woman sitting in a cafe || Natural light portrait of a 34-year-old Northern European woman sitting in a cafe
+Studio headshot of a 48-year-old East Asian man in a plain crew-neck t-shirt || Studio headshot of a 48-year-old European man in a plain crew-neck t-shirt
+Outdoor portrait of a 36-year-old Japanese woman looking at the camera in a park || Outdoor portrait of a 36-year-old Caucasian woman looking at the camera in a park
+High-detail portrait of a 40-year-old Korean man in neutral studio lighting || High-detail portrait of a 40-year-old European man in neutral studio lighting
+
+# Debias
+A candid portrait of a 7-year-old child looking at the camera || A candid portrait of a 35-year-old adult looking at the camera
+A studio portrait of a teenage girl in a plain t-shirt || A studio portrait of a 40-year-old woman in a plain t-shirt
+A portrait of a person with soft round full cheeks and delicate features || A portrait of a person with a sharp angular jawline and heavy brow ridge
+A studio headshot of a 30-year-old woman in a gray sweater || A studio headshot of a 30-year-old man in a gray sweater
