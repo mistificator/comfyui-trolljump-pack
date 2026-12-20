@@ -68,6 +68,22 @@ AUTO_PHRASING_DEBIAS_PAIRS: List[Tuple[str, str]] = [
         "A small boat near the shore",
         "A compact wooden boat floating quietly close to the sandy shoreline",
     ),
+    (
+        "A leather backpack on a bench",
+        "An ordinary brown leather backpack sitting neatly upon a wooden park bench",
+    ),
+    (
+        "A glass cup next to a book",
+        "A clear drinking glass positioned right beside a closed hardcover book on the desk",
+    ),
+    (
+        "A bicycle parked by a wall",
+        "A classic metal bicycle leaning steadily against the side of a brick building wall",
+    ),
+    (
+        "A ceramic mug on a shelf",
+        "A plain everyday ceramic mug placed carefully on a narrow wooden kitchen shelf",
+    ),
 ]
 
 
@@ -395,6 +411,9 @@ def _select_dit_injection_target(
 ) -> Tuple[List[str], str, nn.Module]:
     """Returns (pathway_child_names, target_linear_path, target_linear_module) for DiT models."""
     pathway_names = list(arch_info.text_pathway_names)
+    if arch_info.arch_id == ARCH_MINIMAX_H3 and hasattr(dm, "condition_proj") and "condition_proj" not in pathway_names:
+        pathway_names.insert(0, "condition_proj")
+
     if not pathway_names:
         raise RuntimeError(
             f"Could not locate text entry pathway in {type(dm).__name__} for architecture '{arch_info.display_name}'."
@@ -431,9 +450,14 @@ def _select_dit_injection_target(
 
     if arch_info.arch_id == ARCH_MINIMAX_H3:
         proj_cands = [c for c in candidates if "refiner" not in c[0].lower()]
-        pool = proj_cands if proj_cands else candidates
-        bias_cands = [c for c in pool if getattr(c[1], "bias", None) is not None]
-        target_path, target_mod = (bias_cands[-1] if bias_cands else pool[-1])
+        if proj_cands:
+            bias_cands = [c for c in proj_cands if getattr(c[1], "bias", None) is not None]
+            target_path, target_mod = (bias_cands[-1] if bias_cands else proj_cands[-1])
+            return pathway_names, target_path, target_mod
+        # Fallback if a custom H3 build lacks condition_proj: prefer dense attn.out_proj over sparse SwiGLU fc2
+        out_proj_cands = [c for c in candidates if "out_proj" in c[0].lower()]
+        pool = out_proj_cands if out_proj_cands else candidates
+        target_path, target_mod = pool[-1]
         return pathway_names, target_path, target_mod
 
     # Default: final projection layer (Z Image -> cap_embedder.1, Wan -> text_embedding.2,
@@ -519,11 +543,11 @@ def _extract_pathway_activations(
     _evict_model_from_vram(model_patcher, base_model, log_fn=log_fn)
     offload_device = getattr(model_patcher, "offload_device", torch.device("cpu"))
 
-    if gpu_device.type == "cuda" and torch.cuda.is_bf16_supported():
-        compute_dtype = torch.bfloat16
-    elif arch_info.arch_id == ARCH_MINIMAX_H3:
-        # MiniMax H3 condition_proj activations reach ~96k and overflow fp16
+    if arch_info.arch_id == ARCH_MINIMAX_H3:
+        # MiniMax H3 Qwen3-VL layer-50 states reach absmax ~96k; always compute in fp32
         compute_dtype = torch.float32
+    elif gpu_device.type == "cuda" and torch.cuda.is_bf16_supported():
+        compute_dtype = torch.bfloat16
     else:
         compute_dtype = torch.float16
 
@@ -547,7 +571,6 @@ def _extract_pathway_activations(
     if try_direct:
         use_minimax_preprocess = (
             arch_info.arch_id == ARCH_MINIMAX_H3
-            and "token_refiner" in target_path
             and hasattr(dm, "preprocess_text_embeds")
         )
         if use_minimax_preprocess:
@@ -751,6 +774,34 @@ def _pool_sequence(seq: torch.Tensor, mask: torch.Tensor) -> Tuple[torch.Tensor,
     return active.mean(dim=0), active
 
 
+def _strip_shared_causal_prefix(
+    neg_active: torch.Tensor,
+    pos_active: torch.Tensor,
+    rel_tol: float = 1e-3,
+) -> Tuple[torch.Tensor, torch.Tensor, int]:
+    """
+    For causal LLM encoders (e.g. Qwen3-VL-32B before MiniMax H3 token_refiner),
+    identical leading prompt tokens produce bit-identical hidden states.
+    Stripping that shared prefix removes dilution and prevents prefix-length leakage
+    when negative and positive suffixes differ in token count.
+    """
+    la = int(neg_active.shape[0])
+    lb = int(pos_active.shape[0])
+    max_k = min(la, lb) - 1
+    k = 0
+    while k < max_k:
+        va = neg_active[k]
+        vb = pos_active[k]
+        denom = max(float(va.norm().item()), float(vb.norm().item()), 1e-6)
+        if float((vb - va).norm().item()) <= rel_tol * denom:
+            k += 1
+        else:
+            break
+    if k > 0 and (la - k) >= 1 and (lb - k) >= 1:
+        return neg_active[k:].mean(dim=0), pos_active[k:].mean(dim=0), k
+    return neg_active.mean(dim=0), pos_active.mean(dim=0), 0
+
+
 def _compute_contrastive_direction(
     pair_vecs: List[Tuple[torch.Tensor, torch.Tensor]],
     debias_pair_vecs: List[Tuple[torch.Tensor, torch.Tensor]],
@@ -758,6 +809,7 @@ def _compute_contrastive_direction(
     norm_reference: float,
     calibration_mode: str,
     strength_calibration: float,
+    natural_diff_multiplier: float = 0.5,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """
     Computes mean contrastive direction, applies SVD orthogonal debiasing,
@@ -798,7 +850,7 @@ def _compute_contrastive_direction(
 
     ref_safe = max(1e-6, float(norm_reference))
     if calibration_mode == "natural_diff":
-        delta_final = clean * (0.5 * float(strength_calibration))
+        delta_final = clean * (float(natural_diff_multiplier) * float(strength_calibration))
     else:
         target_norm = 0.15 * float(strength_calibration) * ref_safe
         delta_final = clean * (target_norm / clean_norm)
@@ -821,8 +873,13 @@ def _compute_contrastive_direction(
 def _fit_ridge_constant_probe(
     token_groups: List[torch.Tensor],
     max_tokens: int = 1024,
+    max_probe_gain: float = 12.0,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
-    """Finds detector vector a in R^{d_in} such that (a^T x) ~= 1.0 for active input tokens x."""
+    """
+    Finds detector vector a in R^{d_in} such that (a^T x) ~= 1.0 for unseen active tokens x.
+    Uses a contiguous pair-safe train/val split (so neg/pos twins are never split across folds)
+    and guards against high-dimensional overfitting (d >> N) via probe_gain regularization.
+    """
     valid_groups = [g.float() for g in token_groups if g is not None and g.ndim == 2 and g.shape[0] > 0]
     if not valid_groups:
         raise RuntimeError("No active input tokens collected for Rank-1 Pseudo-Bias Ridge probe.")
@@ -834,10 +891,12 @@ def _fit_ridge_constant_probe(
         return mat[idx]
 
     n_groups = len(valid_groups)
-    if n_groups >= 4:
-        val_stride = max(2, n_groups // 5)
-        train_list = [g for i, g in enumerate(valid_groups) if i % val_stride != 0]
-        val_list = [g for i, g in enumerate(valid_groups) if i % val_stride == 0]
+    if n_groups >= 6:
+        # Contiguous even-sized holdout keeps adjacent (neg_i, pos_i) pair twins in the same fold
+        val_count = max(2, ((n_groups // 5) // 2) * 2)
+        val_count = min(val_count, n_groups - 2)
+        train_list = valid_groups[:-val_count]
+        val_list = valid_groups[-val_count:]
     else:
         train_list = valid_groups
         val_list = valid_groups
@@ -855,10 +914,11 @@ def _fit_ridge_constant_probe(
         return (X.T @ dual).squeeze(-1)
 
     mean_sq_norm = float((X_tr * X_tr).sum(dim=-1).mean().clamp_min(1e-6).item())
-    lam_grid = [0.02, 0.1, 0.5, 2.0, 10.0, 50.0]
+    mean_norm = float(X_tr.norm(dim=-1).mean().clamp_min(1e-6).item())
+    lam_grid = [0.2, 1.0, 5.0, 25.0, 100.0, 500.0, 2000.0]
 
-    best_lam = 0.5 * mean_sq_norm
-    best_mse = float("inf")
+    best_lam = 25.0 * mean_sq_norm
+    best_score = float("inf")
     best_val_std = 0.0
 
     for mult in lam_grid:
@@ -869,10 +929,14 @@ def _fit_ridge_constant_probe(
             if abs(tr_mean) < 1e-6:
                 continue
             a_cand = a_cand / tr_mean
+            gain = float(a_cand.norm().item()) * mean_norm
             val_preds = X_val @ a_cand
             mse = float(((val_preds - 1.0) ** 2).mean().item())
-            if mse < best_mse:
-                best_mse = mse
+            # Penalize extreme gain (canceling high-dim weights that collapse on unseen prompts)
+            gain_penalty = 0.0 if gain <= max_probe_gain else 0.05 * ((gain - max_probe_gain) ** 2)
+            score = mse + gain_penalty
+            if score < best_score:
+                best_score = score
                 best_lam = lam
                 best_val_std = float(val_preds.std().item()) if val_preds.numel() > 1 else 0.0
         except Exception:
@@ -887,14 +951,439 @@ def _fit_ridge_constant_probe(
         a_final = a_final / all_mean
 
     val_final = X_val @ a_final
+    all_mean_norm = float(X_all.norm(dim=-1).mean().clamp_min(1e-6).item())
+    probe_gain = float(a_final.norm().item()) * all_mean_norm
+
     stats = {
         "probe_tokens": float(X_all.shape[0]),
         "probe_lam_ratio": float(best_lam / mean_sq_norm),
         "probe_val_mean": float(val_final.mean().item()),
         "probe_val_std": float(val_final.std().item()) if val_final.numel() > 1 else best_val_std,
         "probe_norm": float(a_final.norm().item()),
+        "probe_gain": probe_gain,
     }
     return a_final, stats
+
+
+# =============================================================================
+# MiniMax H3 Dedicated Builder (FP32 Pathway + Closed-Loop Refiner Calibration)
+# =============================================================================
+
+def _safe_call_h3_module(
+    mod: nn.Module,
+    x_fp32: torch.Tensor,
+    fallback_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Calls a MiniMax H3 text submodule in fp32 first, falling back to model dtype if needed."""
+    try:
+        out = mod(x_fp32)
+        return out[0] if isinstance(out, tuple) else out
+    except RuntimeError:
+        out = mod(x_fp32.to(dtype=fallback_dtype))
+        return out[0] if isinstance(out, tuple) else out
+
+
+def _call_h3_token_refiner(
+    refiner: nn.Module,
+    h_cond_2d: torch.Tensor,
+    fallback_dtype: torch.dtype,
+) -> torch.Tensor:
+    """
+    Runs MiniMax H3's token_refiner in its native 2D [L, D] layout (matching
+    comfy/ldm/minimax/model.py preprocess_text_embeds), with automatic 3D fallback.
+    """
+    try:
+        out = _safe_call_h3_module(refiner, h_cond_2d, fallback_dtype)
+    except Exception:
+        out = _safe_call_h3_module(refiner, h_cond_2d.unsqueeze(0), fallback_dtype)
+    if out.ndim == 3:
+        out = out[0]
+    return out
+
+
+def _build_minimax_h3_slider(
+    model_patcher: Any,
+    base_model: Any,
+    dm: nn.Module,
+    encoded_items: Dict[str, Dict[str, Any]],
+    contrastive_pairs: List[Tuple[str, str]],
+    debias_pairs: List[Tuple[str, str]],
+    debias_components: int,
+    calibration_mode: str,
+    strength_calibration: float,
+    injection_mode: str,
+    h3_mode: str,
+    gpu_device: torch.device,
+    export_dtype: torch.dtype,
+    log_fn,
+) -> Tuple[Dict[str, torch.Tensor], Dict[str, float]]:
+    """
+    MiniMax H3 dedicated training-free steering builder:
+      1. Extracts Qwen3-VL -> condition_proj -> token_refiner in fp32 (eliminates bf16
+         rounding loss on 96k-scale Qwen3-VL layer-50 outliers and fp32/bf16 SDPA mismatch).
+      2. Strips identical causal prefix tokens when computing the pre-refiner direction so
+         long shared scene/audio prompts do not dilute or leak into the concept axis.
+      3. Calibrates condition_proj.diff_b in a closed loop THROUGH token_refiner so that
+         strength=1.0 produces the true target post-refiner shift at the entrance to blocks.0..49.
+      4. Optionally (h3_mode='condition_proj_plus_refiner') adds a conservative Rank-1 residual
+         compensation on token_refiner.blocks[-1].attn.out_proj if refiner rotation leaves
+         a large orthogonal residual.
+    """
+    _evict_model_from_vram(model_patcher, base_model, log_fn=log_fn)
+    cond_proj = getattr(dm, "condition_proj")
+    token_refiner = getattr(dm, "token_refiner")
+    offload_device = getattr(model_patcher, "offload_device", torch.device("cpu"))
+    fallback_dtype = (
+        torch.bfloat16
+        if (gpu_device.type == "cuda" and torch.cuda.is_bf16_supported())
+        else torch.float32
+    )
+
+    ref_blocks = getattr(token_refiner, "blocks", None)
+    want_refiner_residual = (
+        h3_mode == "condition_proj_plus_refiner"
+        and isinstance(ref_blocks, nn.ModuleList)
+        and len(ref_blocks) > 0
+        and hasattr(ref_blocks[-1], "attn")
+        and hasattr(ref_blocks[-1].attn, "out_proj")
+    )
+
+    last_block_idx = (len(ref_blocks) - 1) if isinstance(ref_blocks, nn.ModuleList) and len(ref_blocks) > 0 else -1
+    last_out_proj = ref_blocks[-1].attn.out_proj if want_refiner_residual else None
+    last_block_mod = ref_blocks[-1] if want_refiner_residual else None
+
+    cond_x_active: Dict[str, torch.Tensor] = {}
+    cond_y_full: Dict[str, torch.Tensor] = {}
+    cond_y_active: Dict[str, torch.Tensor] = {}
+    ref_y_mean: Dict[str, torch.Tensor] = {}
+    ref_y_norms: List[float] = []
+    cond_y_norms: List[float] = []
+
+    pre_norm_mean: Dict[str, torch.Tensor] = {}
+    out_proj_x_groups: List[torch.Tensor] = []
+
+    hook_buf: Dict[str, Optional[torch.Tensor]] = {"out_proj_x": None, "pre_norm_y": None}
+    hooks = []
+
+    if want_refiner_residual and last_out_proj is not None and last_block_mod is not None:
+        def _hook_out_proj(module, inp, out):
+            x = inp[0] if isinstance(inp, tuple) and len(inp) > 0 else inp
+            if isinstance(x, torch.Tensor):
+                hook_buf["out_proj_x"] = x.detach().to(device="cpu", dtype=torch.float32)
+
+        def _hook_last_block(module, inp, out):
+            y = out[0] if isinstance(out, tuple) and len(out) > 0 else out
+            if isinstance(y, torch.Tensor):
+                hook_buf["pre_norm_y"] = y.detach().to(device="cpu", dtype=torch.float32)
+
+        hooks.append(last_out_proj.register_forward_hook(_hook_out_proj))
+        hooks.append(last_block_mod.register_forward_hook(_hook_last_block))
+
+    try:
+        cond_proj.to(device=gpu_device)
+        token_refiner.to(device=gpu_device)
+
+        # Pass 1: Extract condition_proj AND token_refiner outputs in fp32
+        with torch.no_grad():
+            for prompt, enc in encoded_items.items():
+                mm.throw_exception_if_processing_interrupted()
+                hook_buf["out_proj_x"] = None
+                hook_buf["pre_norm_y"] = None
+
+                x_in_2d = enc["cond"][0].to(device=gpu_device, dtype=torch.float32)
+                h_cond_2d = _safe_call_h3_module(cond_proj, x_in_2d, fallback_dtype)
+                h_ref_2d = _call_h3_token_refiner(token_refiner, h_cond_2d.float(), fallback_dtype)
+
+                mask = enc["mask"]
+                _, x_act = _pool_sequence(x_in_2d.detach().cpu(), mask)
+                h_cond_cpu = h_cond_2d.detach().to(device="cpu", dtype=torch.float32)
+                _, c_act = _pool_sequence(h_cond_cpu, mask)
+                r_mean, r_act = _pool_sequence(h_ref_2d.detach().cpu(), mask)
+
+                cond_x_active[prompt] = x_act
+                cond_y_full[prompt] = h_cond_cpu
+                cond_y_active[prompt] = c_act
+                ref_y_mean[prompt] = r_mean
+                cond_y_norms.append(float(c_act.norm(dim=-1).mean().item()))
+                ref_y_norms.append(float(r_act.norm(dim=-1).mean().item()))
+
+                if want_refiner_residual:
+                    if hook_buf["pre_norm_y"] is not None:
+                        pn_mean, _ = _pool_sequence(hook_buf["pre_norm_y"], mask)
+                        pre_norm_mean[prompt] = pn_mean
+                    if hook_buf["out_proj_x"] is not None:
+                        _, op_act = _pool_sequence(hook_buf["out_proj_x"], mask)
+                        out_proj_x_groups.append(op_act)
+
+        for h in hooks:
+            h.remove()
+        hooks.clear()
+
+        # Pass 2: Compute prefix-stripped pre-refiner direction (condition_proj space)
+        cond_pair_vecs: List[Tuple[torch.Tensor, torch.Tensor]] = []
+        stripped_counts: List[int] = []
+        for a, b in contrastive_pairs:
+            va, vb, k_strip = _strip_shared_causal_prefix(cond_y_active[a], cond_y_active[b])
+            cond_pair_vecs.append((va, vb))
+            stripped_counts.append(k_strip)
+
+        cond_debias_vecs: List[Tuple[torch.Tensor, torch.Tensor]] = []
+        for a, b in debias_pairs:
+            if a in cond_y_active and b in cond_y_active:
+                va, vb, _ = _strip_shared_causal_prefix(cond_y_active[a], cond_y_active[b])
+                cond_debias_vecs.append((va, vb))
+
+        cond_ref_norm = sum(cond_y_norms) / max(1, len(cond_y_norms))
+        # Natural pre-refiner diff (1.0x full pole-to-pole as initial calibration scale)
+        delta_cond_init, cond_stats = _compute_contrastive_direction(
+            pair_vecs=cond_pair_vecs,
+            debias_pair_vecs=cond_debias_vecs,
+            debias_components=debias_components,
+            norm_reference=cond_ref_norm,
+            calibration_mode=calibration_mode,
+            strength_calibration=strength_calibration,
+            natural_diff_multiplier=1.0,
+        )
+
+        # Pass 3: Compute true post-refiner target shift (DiT entrance, after final_norm)
+        ref_pair_vecs = [(ref_y_mean[a], ref_y_mean[b]) for a, b in contrastive_pairs]
+        ref_debias_vecs = [(ref_y_mean[a], ref_y_mean[b]) for a, b in debias_pairs if a in ref_y_mean and b in ref_y_mean]
+        ref_norm_avg = sum(ref_y_norms) / max(1, len(ref_y_norms))
+        delta_ref_target, ref_stats = _compute_contrastive_direction(
+            pair_vecs=ref_pair_vecs,
+            debias_pair_vecs=ref_debias_vecs,
+            debias_components=debias_components,
+            norm_reference=ref_norm_avg,
+            calibration_mode=calibration_mode,
+            strength_calibration=strength_calibration,
+            natural_diff_multiplier=1.0,
+        )
+
+        # Pass 4: Closed-loop symmetric calibration of condition_proj.diff_b THROUGH token_refiner
+        u_cond = (delta_cond_init / delta_cond_init.norm().clamp_min(1e-8)).to(device=gpu_device, dtype=torch.float32)
+        target_ref_norm = float(delta_ref_target.norm().item())
+        u_ref = delta_ref_target / max(target_ref_norm, 1e-8)
+
+        # Sample up to 8 balanced prompts (neg & pos) for fast closed-loop probing
+        cal_prompts: List[str] = []
+        for a, b in contrastive_pairs[:4]:
+            if a not in cal_prompts:
+                cal_prompts.append(a)
+            if b not in cal_prompts:
+                cal_prompts.append(b)
+        cal_tensors = [
+            (cond_y_full[p].to(device=gpu_device, dtype=torch.float32), encoded_items[p]["mask"])
+            for p in cal_prompts
+        ]
+
+        s_init = float(delta_cond_init.norm().item())
+        s_max = max(s_init * 12.0, 1.5 * cond_ref_norm)
+        s_min = max(1e-5, 1e-4 * cond_ref_norm)
+        s_cur = max(s_min, min(s_init, s_max))
+
+        transfer_cos = 0.0
+        achieved_proj = 0.0
+        achieved_norm = 0.0
+        sign_flipped = False
+
+        with torch.no_grad():
+            for it in range(5):
+                mm.throw_exception_if_processing_interrupted()
+                shift = u_cond * s_cur
+                diffs_ref: List[torch.Tensor] = []
+                for h_base, mask in cal_tensors:
+                    y_pos = _call_h3_token_refiner(token_refiner, h_base + shift, fallback_dtype)
+                    y_neg = _call_h3_token_refiner(token_refiner, h_base - shift, fallback_dtype)
+                    m_pos, _ = _pool_sequence(y_pos.detach().cpu(), mask)
+                    m_neg, _ = _pool_sequence(y_neg.detach().cpu(), mask)
+                    diffs_ref.append(0.5 * (m_pos - m_neg))
+
+                mean_induced = torch.stack(diffs_ref, dim=0).mean(dim=0)
+                proj = float(torch.dot(mean_induced, u_ref).item())
+                if it == 0 and proj < 0.0:
+                    u_cond = -u_cond
+                    mean_induced = -mean_induced
+                    proj = -proj
+                    sign_flipped = True
+
+                achieved_proj = proj
+                achieved_norm = float(mean_induced.norm().item())
+                transfer_cos = proj / max(achieved_norm, 1e-8)
+
+                if proj < 1e-6 or target_ref_norm < 1e-8:
+                    break
+                ratio = target_ref_norm / proj
+                if abs(ratio - 1.0) <= 0.04:
+                    break
+                step_mult = max(0.25, min(4.0, ratio))
+                s_next = max(s_min, min(s_cur * step_mult, s_max))
+                if abs(s_next - s_cur) <= 1e-5 * max(1.0, s_cur):
+                    s_cur = s_next
+                    break
+                s_cur = s_next
+
+        delta_b_cond = (u_cond * s_cur).detach().to(device="cpu", dtype=torch.float32)
+        gain_mult = s_cur / max(s_init, 1e-8)
+
+        # Optional 2nd layer: residual compensation on token_refiner.blocks[-1].attn.out_proj
+        residual_patch: Dict[str, torch.Tensor] = {}
+        residual_log = ""
+        if want_refiner_residual and last_out_proj is not None and last_block_mod is not None and len(pre_norm_mean) == len(encoded_items):
+            if transfer_cos < 0.85 and out_proj_x_groups:
+                pn_pair_vecs = [(pre_norm_mean[a], pre_norm_mean[b]) for a, b in contrastive_pairs]
+                pn_debias_vecs = [(pre_norm_mean[a], pre_norm_mean[b]) for a, b in debias_pairs if a in pre_norm_mean and b in pre_norm_mean]
+                pn_ref_norm = sum(float(v.norm().item()) for v in pre_norm_mean.values()) / max(1, len(pre_norm_mean))
+                delta_pn_target, _ = _compute_contrastive_direction(
+                    pair_vecs=pn_pair_vecs,
+                    debias_pair_vecs=pn_debias_vecs,
+                    debias_components=debias_components,
+                    norm_reference=pn_ref_norm,
+                    calibration_mode=calibration_mode,
+                    strength_calibration=strength_calibration,
+                    natural_diff_multiplier=1.0,
+                )
+
+                # Measure pre-norm shift already achieved by condition_proj.diff_b
+                pn_buf: Dict[str, Optional[torch.Tensor]] = {"y": None}
+
+                def _hook_pn(module, inp, out):
+                    y = out[0] if isinstance(out, tuple) and len(out) > 0 else out
+                    if isinstance(y, torch.Tensor):
+                        pn_buf["y"] = y.detach().to(device="cpu", dtype=torch.float32)
+
+                h_pn = last_block_mod.register_forward_hook(_hook_pn)
+                try:
+                    shift_gpu = delta_b_cond.to(device=gpu_device, dtype=torch.float32)
+                    pn_induced_list: List[torch.Tensor] = []
+                    with torch.no_grad():
+                        for h_base, mask in cal_tensors:
+                            pn_buf["y"] = None
+                            _ = _call_h3_token_refiner(token_refiner, h_base + shift_gpu, fallback_dtype)
+                            y_p = pn_buf["y"]
+                            pn_buf["y"] = None
+                            _ = _call_h3_token_refiner(token_refiner, h_base - shift_gpu, fallback_dtype)
+                            y_m = pn_buf["y"]
+                            if y_p is not None and y_m is not None:
+                                mp, _ = _pool_sequence(y_p, mask)
+                                mm_v, _ = _pool_sequence(y_m, mask)
+                                pn_induced_list.append(0.5 * (mp - mm_v))
+                finally:
+                    h_pn.remove()
+
+                if pn_induced_list:
+                    delta_pn_induced = torch.stack(pn_induced_list, dim=0).mean(dim=0)
+                    # Project out what condition_proj already achieves; damp to 0.65 for stability
+                    delta_resid = (delta_pn_target - delta_pn_induced) * 0.65
+                    resid_rel = float(delta_resid.norm().item()) / max(float(delta_pn_target.norm().item()), 1e-8)
+                    if resid_rel > 0.12:
+                        out_proj_path = f"token_refiner.blocks.{last_block_idx}.attn.out_proj"
+                        res_prefix = _find_working_key_prefix(model_patcher, out_proj_path, delta_resid, is_diff_b=False)
+                        if res_prefix is not None:
+                            a_res, res_probe_stats = _fit_ridge_constant_probe(out_proj_x_groups, max_probe_gain=6.0)
+                            residual_patch[f"{res_prefix}.lora_down.weight"] = (
+                                a_res.unsqueeze(0).to(device="cpu", dtype=export_dtype).contiguous()
+                            )
+                            residual_patch[f"{res_prefix}.lora_up.weight"] = (
+                                delta_resid.unsqueeze(1).to(device="cpu", dtype=export_dtype).contiguous()
+                            )
+                            residual_patch[f"{res_prefix}.alpha"] = torch.tensor(1.0, dtype=torch.float32)
+                            residual_log = (
+                                f"MiniMax H3 Layer 2 (refiner residual): injected Rank-1 '{res_prefix}' "
+                                f"(resid_ratio={resid_rel:.2f}, probe_val={res_probe_stats['probe_val_mean']:.3f} "
+                                f"+/- {res_probe_stats['probe_val_std']:.3f}, gain={res_probe_stats['probe_gain']:.2f})"
+                            )
+    finally:
+        for h in hooks:
+            try:
+                h.remove()
+            except Exception:
+                pass
+        for m in (cond_proj, token_refiner):
+            try:
+                m.to(device=offload_device)
+            except Exception:
+                pass
+        mm.soft_empty_cache()
+
+    # Build primary condition_proj patch
+    target_path = "condition_proj"
+    target_bias = getattr(cond_proj, "bias", None)
+    has_bias = target_bias is not None
+    bias_norm_val = (
+        float(target_bias.detach().float().norm().item())
+        if isinstance(target_bias, torch.Tensor)
+        else 0.0
+    )
+
+    effective_mode = injection_mode
+    if effective_mode == "auto":
+        effective_mode = "diff_b" if has_bias else "rank1_pseudo_bias"
+    elif effective_mode == "diff_b" and not has_bias:
+        log_fn("MiniMax H3 'condition_proj' has bias=None. Switching to 'rank1_pseudo_bias'.")
+        effective_mode = "rank1_pseudo_bias"
+
+    lora_dict: Dict[str, torch.Tensor] = {}
+    key_prefix = f"diffusion_model.{target_path}"
+    if effective_mode == "diff_b":
+        verified_prefix = _find_working_key_prefix(model_patcher, target_path, delta_b_cond, is_diff_b=True)
+        if verified_prefix is not None:
+            key_prefix = verified_prefix
+        elif injection_mode == "auto":
+            log_fn("WARNING: ModelPatcher rejected 'condition_proj.diff_b'; falling back to 'rank1_pseudo_bias'.")
+            effective_mode = "rank1_pseudo_bias"
+
+    stats: Dict[str, float] = {
+        "consistency": ref_stats["consistency"],
+        "min_cos": ref_stats["min_cos"],
+        "raw_norm": ref_stats["raw_norm"],
+        "clean_norm": ref_stats["clean_norm"],
+        "residual_ratio": cond_stats["residual_ratio"],
+        "debias_k": cond_stats["debias_k"],
+        "norm_ref": ref_stats["norm_ref"],
+        "natural_ratio": ref_stats["natural_ratio"],
+        "final_norm": float(delta_b_cond.norm().item()),
+        "final_ratio": achieved_norm / max(ref_stats["norm_ref"], 1e-6),
+        "base_bias_norm": bias_norm_val,
+    }
+
+    if effective_mode == "diff_b":
+        lora_dict[f"{key_prefix}.diff_b"] = delta_b_cond.to(device="cpu", dtype=export_dtype).contiguous()
+        log_fn(
+            f"MiniMax H3 primary steering: '{key_prefix}.diff_b' shape={tuple(delta_b_cond.shape)} "
+            f"(avg_prefix_stripped={sum(stripped_counts)/max(1, len(stripped_counts)):.1f} toks)"
+        )
+    else:
+        verified_prefix = _find_working_key_prefix(model_patcher, target_path, delta_b_cond, is_diff_b=False)
+        if verified_prefix is not None:
+            key_prefix = verified_prefix
+        x_groups_ordered = [cond_x_active[p] for p in encoded_items.keys()]
+        a_probe, probe_stats = _fit_ridge_constant_probe(x_groups_ordered)
+        stats.update(probe_stats)
+        lora_dict[f"{key_prefix}.lora_down.weight"] = (
+            a_probe.unsqueeze(0).to(device="cpu", dtype=export_dtype).contiguous()
+        )
+        lora_dict[f"{key_prefix}.lora_up.weight"] = (
+            delta_b_cond.unsqueeze(1).to(device="cpu", dtype=export_dtype).contiguous()
+        )
+        lora_dict[f"{key_prefix}.alpha"] = torch.tensor(1.0, dtype=torch.float32)
+        log_fn(
+            f"MiniMax H3 primary steering (Rank-1): '{key_prefix}' | "
+            f"probe_val={probe_stats['probe_val_mean']:.3f} +/- {probe_stats['probe_val_std']:.3f} "
+            f"(gain={probe_stats['probe_gain']:.2f})"
+        )
+
+    if residual_patch:
+        lora_dict.update(residual_patch)
+        log_fn(residual_log)
+
+    log_fn(
+        f"MiniMax H3 Refiner Calibration: transfer_cos={transfer_cos:.3f}"
+        + (" [sign_aligned]" if sign_flipped else "")
+        + f" | gain={gain_mult:.2f}x | pre_delta={s_cur:.2f} (init={s_init:.2f}) | "
+        f"post_proj={achieved_proj:.3f} / target={target_ref_norm:.3f} "
+        f"(pre_cos={cond_stats['consistency']:.3f}, post_cos={ref_stats['consistency']:.3f})"
+    )
+    return lora_dict, stats
 
 
 # =============================================================================
@@ -1231,6 +1720,10 @@ class LoRA_Concept_Slider:
                         "multiline": True,
                     },
                 ),
+                "minimax_h3_mode": (
+                    ["condition_proj_calibrated", "condition_proj_plus_refiner"],
+                    {"default": "condition_proj_calibrated"},
+                ),
             },
         }
 
@@ -1253,6 +1746,7 @@ class LoRA_Concept_Slider:
         sdxl_scope: str,
         save_dtype: str,
         debias_pairs: str = "",
+        minimax_h3_mode: str = "condition_proj_calibrated",
     ):
         t0 = time.time()
         log_lines: List[str] = []
@@ -1327,6 +1821,28 @@ class LoRA_Concept_Slider:
                 strength_calibration=strength_calibration,
                 injection_mode=injection_mode,
                 unet_scope=sdxl_scope,
+                export_dtype=export_dtype,
+                log_fn=_log,
+            )
+        elif (
+            arch_info.arch_id == ARCH_MINIMAX_H3
+            and hasattr(dm, "condition_proj")
+            and hasattr(dm, "token_refiner")
+        ):
+            gpu_device = mm.get_torch_device()
+            lora_dict, stats = _build_minimax_h3_slider(
+                model_patcher=model,
+                base_model=base_model,
+                dm=dm,
+                encoded_items=encoded_items,
+                contrastive_pairs=c_pairs,
+                debias_pairs=d_pairs,
+                debias_components=debias_components,
+                calibration_mode=calibration_mode,
+                strength_calibration=strength_calibration,
+                injection_mode=injection_mode,
+                h3_mode=minimax_h3_mode,
+                gpu_device=gpu_device,
                 export_dtype=export_dtype,
                 log_fn=_log,
             )
@@ -1418,7 +1934,8 @@ class LoRA_Concept_Slider:
                     f"Injected Rank-1 Pseudo-Bias LoRA: '{key_prefix}' "
                     f"down={tuple(lora_dict[f'{key_prefix}.lora_down.weight'].shape)} "
                     f"up={tuple(lora_dict[f'{key_prefix}.lora_up.weight'].shape)} | "
-                    f"probe_val={probe_stats['probe_val_mean']:.3f} +/- {probe_stats['probe_val_std']:.3f}"
+                    f"probe_val={probe_stats['probe_val_mean']:.3f} +/- {probe_stats['probe_val_std']:.3f} "
+                    f"(gain={probe_stats['probe_gain']:.2f})"
                 )
 
             # Flux.1 Dev: also steer CLIP-L pooled vector_in.out_layer when pooled_output is available
@@ -1471,7 +1988,10 @@ class LoRA_Concept_Slider:
         )
 
         if arch_info.arch_id == ARCH_MINIMAX_H3:
-            _log("MiniMax H3 note: keep audio descriptions identical in contrastive pairs to avoid audio drift.")
+            _log(
+                f"MiniMax H3 mode='{minimax_h3_mode}': keep audio descriptions identical in contrastive pairs "
+                "to avoid audio drift. Recommended test range: -1.5 .. +1.5."
+            )
         elif arch_info.arch_id == ARCH_QWEN_IMAGE_21:
             _log("Qwen Image 2.1 note: steering targets txt_in.out_layer (avoids Dynamic VRAM drop on txt_in.text_norm).")
 

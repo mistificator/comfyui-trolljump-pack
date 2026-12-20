@@ -1,6 +1,6 @@
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -13,8 +13,11 @@ import torch.nn as nn
 ARCH_AUTO = "auto"
 ARCH_Z_IMAGE = "z_image"
 ARCH_KREA2 = "krea2"
+ARCH_MOSS_IMAGE = "moss_image"
 ARCH_FLUX1_DEV = "flux1_dev"
+ARCH_FLUX2 = "flux2"
 ARCH_FLUX2_KLEIN = "flux2_klein"
+ARCH_FLUX3 = "flux3"
 ARCH_QWEN_IMAGE = "qwen_image"
 ARCH_QWEN_IMAGE_21 = "qwen_image_21"
 ARCH_SDXL = "sdxl"
@@ -27,8 +30,11 @@ MODEL_TYPE_CHOICES: List[str] = [
     "Auto",
     "Z Image",
     "Krea 2",
+    "MOSS-Image",
     "Flux.1 Dev",
+    "Flux.2",
     "Flux.2 Klein",
+    "Flux.3 / Flux.3 Klein",
     "Qwen Image / Edit",
     "Qwen Image 2.1",
     "SDXL (Pony / Illustrious)",
@@ -41,8 +47,15 @@ ARCH_DISPLAY_TO_ID: Dict[str, str] = {
     "Auto": ARCH_AUTO,
     "Z Image": ARCH_Z_IMAGE,
     "Krea 2": ARCH_KREA2,
+    "MOSS-Image": ARCH_MOSS_IMAGE,
+    "MOSS": ARCH_MOSS_IMAGE,
     "Flux.1 Dev": ARCH_FLUX1_DEV,
+    "Flux.2": ARCH_FLUX2,
+    "Flux.2 Dev": ARCH_FLUX2,
     "Flux.2 Klein": ARCH_FLUX2_KLEIN,
+    "Flux.3 / Flux.3 Klein": ARCH_FLUX3,
+    "Flux.3": ARCH_FLUX3,
+    "Flux.3 Klein": ARCH_FLUX3,
     "Qwen Image / Edit": ARCH_QWEN_IMAGE,
     "Qwen Image 2.1": ARCH_QWEN_IMAGE_21,
     "SDXL (Pony / Illustrious)": ARCH_SDXL,
@@ -55,8 +68,11 @@ ARCH_ID_TO_DISPLAY: Dict[str, str] = {
     ARCH_AUTO: "Auto",
     ARCH_Z_IMAGE: "Z Image",
     ARCH_KREA2: "Krea 2",
+    ARCH_MOSS_IMAGE: "MOSS-Image",
     ARCH_FLUX1_DEV: "Flux.1 Dev",
+    ARCH_FLUX2: "Flux.2",
     ARCH_FLUX2_KLEIN: "Flux.2 Klein",
+    ARCH_FLUX3: "Flux.3 / Flux.3 Klein",
     ARCH_QWEN_IMAGE: "Qwen Image / Edit",
     ARCH_QWEN_IMAGE_21: "Qwen Image 2.1",
     ARCH_SDXL: "SDXL (Pony / Illustrious)",
@@ -69,8 +85,11 @@ ARCH_ID_TO_DISPLAY: Dict[str, str] = {
 ARCH_FAMILY_MAP: Dict[str, str] = {
     ARCH_Z_IMAGE: "dit",
     ARCH_KREA2: "dit",
+    ARCH_MOSS_IMAGE: "dit",
     ARCH_FLUX1_DEV: "dit",
+    ARCH_FLUX2: "dit",
     ARCH_FLUX2_KLEIN: "dit",
+    ARCH_FLUX3: "dit",
     ARCH_QWEN_IMAGE: "dit",
     ARCH_QWEN_IMAGE_21: "dit",
     ARCH_SDXL: "unet",
@@ -157,6 +176,8 @@ def resolve_module_by_path(root: nn.Module, path: str) -> Optional[nn.Module]:
     for part in path.split("."):
         if hasattr(cur, part):
             cur = getattr(cur, part)
+        elif isinstance(cur, nn.ModuleDict) and part in cur:
+            cur = cur[part]
         elif isinstance(cur, (nn.ModuleList, nn.Sequential)) and part.isdigit():
             idx = int(part)
             if 0 <= idx < len(cur):
@@ -240,11 +261,15 @@ def _detect_adaln_table(dm: nn.Module) -> bool:
     return False
 
 
-def _has_real_vector_in(dm: nn.Module) -> bool:
-    vec_in = getattr(dm, "vector_in", None)
-    if vec_in is None or isinstance(vec_in, nn.Identity):
+def _has_real_submodule(dm: nn.Module, attr_name: str) -> bool:
+    sub = getattr(dm, attr_name, None)
+    if sub is None or isinstance(sub, nn.Identity):
         return False
-    return len(collect_linear_layers(vec_in)) > 0
+    return len(collect_linear_layers(sub)) > 0
+
+
+def _has_real_vector_in(dm: nn.Module) -> bool:
+    return _has_real_submodule(dm, "vector_in")
 
 
 def _is_qwen21_txt_in(dm: nn.Module) -> bool:
@@ -270,10 +295,13 @@ def _discover_text_pathway_names(dm: nn.Module, arch_id: str) -> List[str]:
             ]
         return names
 
+    if arch_id == ARCH_MOSS_IMAGE:
+        return [n for n in ("text_embedder",) if hasattr(dm, n)]
+
     if arch_id == ARCH_WAN:
         return [n for n in ("text_embedding",) if hasattr(dm, n)]
 
-    if arch_id in (ARCH_FLUX1_DEV, ARCH_FLUX2_KLEIN):
+    if arch_id in (ARCH_FLUX1_DEV, ARCH_FLUX2, ARCH_FLUX2_KLEIN, ARCH_FLUX3):
         return [n for n in ("txt_in",) if hasattr(dm, n)]
 
     if arch_id == ARCH_QWEN_IMAGE:
@@ -291,12 +319,8 @@ def _discover_text_pathway_names(dm: nn.Module, arch_id: str) -> List[str]:
         return []
 
     if arch_id == ARCH_MINIMAX_H3:
-        # Native ComfyUI MiniMax H3: preprocess_text_embeds = token_refiner(condition_proj(x[0])).unsqueeze(0)
-        # Target condition_proj (5120 -> 5376, bias=True, BF16) directly.
-        if hasattr(dm, "condition_proj"):
-            return ["condition_proj"]
-
         preferred = (
+            "condition_proj",
             "cap_embedder",
             "text_embedder",
             "text_embedding",
@@ -319,6 +343,39 @@ def _discover_text_pathway_names(dm: nn.Module, arch_id: str) -> List[str]:
         return found
 
     return []
+
+
+def _collect_extra_block_metadata(dm: nn.Module, arch_id: str) -> Dict[str, Any]:
+    """Collects architecture-specific sub-block counts for downstream nodes."""
+    extra: Dict[str, Any] = {}
+    if arch_id in (ARCH_FLUX1_DEV, ARCH_FLUX2, ARCH_FLUX2_KLEIN):
+        dbl = getattr(dm, "double_blocks", None)
+        sgl = getattr(dm, "single_blocks", None)
+        if isinstance(dbl, nn.ModuleList):
+            extra["num_double_blocks"] = len(dbl)
+        if isinstance(sgl, nn.ModuleList):
+            extra["num_single_blocks"] = len(sgl)
+    elif arch_id == ARCH_FLUX3:
+        cmb = getattr(dm, "content_mode_blocks", None)
+        if isinstance(cmb, nn.ModuleDict):
+            for mode_name, mlist in cmb.items():
+                if isinstance(mlist, nn.ModuleList):
+                    extra[f"num_content_mode_blocks_{mode_name}"] = len(mlist)
+        tmb = getattr(dm, "txt_mode_blocks", None)
+        if isinstance(tmb, nn.ModuleList):
+            extra["num_txt_mode_blocks"] = len(tmb)
+        sgl = getattr(dm, "single_blocks", None)
+        if isinstance(sgl, nn.ModuleList):
+            extra["num_single_blocks"] = len(sgl)
+        lcmb = getattr(dm, "late_content_mode_blocks", None)
+        if isinstance(lcmb, nn.ModuleDict):
+            for mode_name, mlist in lcmb.items():
+                if isinstance(mlist, nn.ModuleList) and len(mlist) > 0:
+                    extra[f"num_late_content_mode_blocks_{mode_name}"] = len(mlist)
+        ltmb = getattr(dm, "late_txt_mode_blocks", None)
+        if isinstance(ltmb, nn.ModuleList) and len(ltmb) > 0:
+            extra["num_late_txt_mode_blocks"] = len(ltmb)
+    return extra
 
 
 # =============================================================================
@@ -359,6 +416,7 @@ def detect_model_architecture(model_or_module: Any, override: str = "Auto") -> M
             is_video=(override_id in (ARCH_WAN, ARCH_MINIMAX_H3)),
             has_adaln_table=has_adaln_table,
             text_pathway_names=_discover_text_pathway_names(dm, override_id),
+            extra=_collect_extra_block_metadata(dm, override_id),
         )
 
     # -------------------------------------------------------------------------
@@ -394,7 +452,19 @@ def detect_model_architecture(model_or_module: Any, override: str = "Auto") -> M
         confidence = 0.99
         reason = "Krea 2 txtfusion/txtmlp or class signature"
 
-    # 3. Z Image / Z Image Turbo
+    # 3. MOSS-Image (single-stream 42-layer DiT with shared_block_modulation + text_embedder)
+    elif (
+        "moss" in dm_cls_low
+        or "moss" in cfg_low
+        or "shared_block_modulation" in child_names
+        or ("video_head_modulation" in child_names and "final_linear_video" in child_names)
+        or ("text_embedder" in child_names and "video_embedder" in child_names)
+    ):
+        arch_id = ARCH_MOSS_IMAGE
+        confidence = 0.99
+        reason = "MOSS-Image shared_block_modulation/text_embedder or class signature"
+
+    # 4. Z Image / Z Image Turbo
     elif (
         "zimage" in cfg_low
         or "z_image" in cfg_low
@@ -408,7 +478,7 @@ def detect_model_architecture(model_or_module: Any, override: str = "Auto") -> M
         confidence = 0.98
         reason = "Z Image cap_embedder + context_refiner/noise_refiner signature"
 
-    # 4. Qwen Image 2.1 (check BEFORE Qwen Image v1 and Flux)
+    # 5. Qwen Image 2.1 (check BEFORE Qwen Image v1 and Flux)
     elif (
         "qwenimage21" in dm_cls_low
         or "qwen_image21" in dm_cls_low
@@ -422,7 +492,7 @@ def detect_model_architecture(model_or_module: Any, override: str = "Auto") -> M
         confidence = 0.99
         reason = "Qwen Image 2.1 compound txt_in (text_norm/in_layer/out_layer) + 32 blocks signature"
 
-    # 5. Qwen Image / Qwen Image Edit (v1, 20B, 60 blocks)
+    # 6. Qwen Image / Qwen Image Edit (v1, 20B, 60 blocks)
     elif (
         "qwen" in dm_cls_low
         or "qwen" in cfg_low
@@ -433,7 +503,7 @@ def detect_model_architecture(model_or_module: Any, override: str = "Auto") -> M
         confidence = 0.98
         reason = "Qwen Image / Edit txt_norm + txt_in + transformer_blocks signature"
 
-    # 6. Wan 2.1 / 2.2
+    # 7. Wan 2.1 / 2.2
     elif (
         "wan" in dm_cls_low
         or "wan" in cfg_low
@@ -446,7 +516,22 @@ def detect_model_architecture(model_or_module: Any, override: str = "Auto") -> M
         confidence = 0.99
         reason = "WanModel text_embedding + patch_embedding/time_projection signature"
 
-    # 7. Flux family: split Flux.2 Klein vs Flux.1 Dev
+    # 8. Flux.3 / Flux.3 Klein (check BEFORE Flux.1 / Flux.2)
+    elif (
+        "flux3" in dm_cls_low
+        or "flux3" in cfg_low
+        or "flux_3" in dm_cls_low
+        or "flux_3" in cfg_low
+        or "content_mode_blocks" in child_names
+        or "txt_mode_blocks" in child_names
+        or "early_stream_modulations" in child_names
+        or "single_stream_modulations" in child_names
+    ):
+        arch_id = ARCH_FLUX3
+        confidence = 0.99
+        reason = "Flux.3 / Flux.3 Klein content_mode_blocks + single_blocks signature"
+
+    # 9. Flux.1 Dev / Flux.2 / Flux.2 Klein
     elif (
         "flux" in dm_cls_low
         or "flux" in cfg_low
@@ -454,23 +539,50 @@ def detect_model_architecture(model_or_module: Any, override: str = "Auto") -> M
     ):
         txt_in = getattr(dm, "txt_in", None)
         txt_has_bias = (txt_in is not None and getattr(txt_in, "bias", None) is not None)
+        txt_in_dim = int(getattr(txt_in, "in_features", 0) or 0)
         has_vec_in = _has_real_vector_in(dm)
+        has_guidance_in = _has_real_submodule(dm, "guidance_in")
+        has_global_mod = (
+            "double_stream_modulation_img" in child_names
+            or "single_stream_modulation" in child_names
+        )
+        n_dbl = len(getattr(dm, "double_blocks", [])) if isinstance(getattr(dm, "double_blocks", None), nn.ModuleList) else 0
+        n_sgl = len(getattr(dm, "single_blocks", [])) if isinstance(getattr(dm, "single_blocks", None), nn.ModuleList) else 0
 
-        if (
+        if "klein" in cfg_low or "klein" in dm_cls_low:
+            arch_id = ARCH_FLUX2_KLEIN
+            confidence = 0.99
+            reason = f"Flux.2 Klein config/class signature ({n_dbl} double + {n_sgl} single)"
+        elif (
             "flux2" in cfg_low
-            or "klein" in cfg_low
             or "flux2" in dm_cls_low
+            or has_global_mod
             or (not txt_has_bias and not has_vec_in)
         ):
-            arch_id = ARCH_FLUX2_KLEIN
-            confidence = 0.98
-            reason = "Flux.2 Klein signature (ops_bias=False, no vector_in)"
+            # Split Flux.2 (32B Dev: 8 double + 48 single, Mistral 15360, guidance_in)
+            # vs Flux.2 Klein (4B: 5+20, 9B: 8+24, Qwen3 7680/12288, no guidance_in)
+            if n_sgl >= 32 or txt_in_dim >= 14000 or (has_guidance_in and n_sgl > 24):
+                arch_id = ARCH_FLUX2
+                confidence = 0.99
+                reason = f"Flux.2 signature ({n_dbl} double + {n_sgl} single, global modulation)"
+            elif n_sgl > 0 and n_sgl <= 28:
+                arch_id = ARCH_FLUX2_KLEIN
+                confidence = 0.98
+                reason = f"Flux.2 Klein signature ({n_dbl} double + {n_sgl} single, ops_bias=False)"
+            elif has_guidance_in:
+                arch_id = ARCH_FLUX2
+                confidence = 0.92
+                reason = "Flux.2 signature (global modulation + guidance_in)"
+            else:
+                arch_id = ARCH_FLUX2_KLEIN
+                confidence = 0.95
+                reason = "Flux.2 Klein signature (ops_bias=False, no vector_in)"
         else:
             arch_id = ARCH_FLUX1_DEV
             confidence = 0.98
-            reason = "Flux.1 Dev signature (txt_in + vector_in + double/single_blocks)"
+            reason = f"Flux.1 Dev signature ({n_dbl} double + {n_sgl} single, txt_in + vector_in)"
 
-    # 8. SDXL (Pony / Illustrious)
+    # 10. SDXL (Pony / Illustrious)
     elif (
         "sdxl" in cfg_low
         or (
@@ -484,7 +596,7 @@ def detect_model_architecture(model_or_module: Any, override: str = "Auto") -> M
         confidence = 0.99
         reason = "SDXL UNet signature (input/middle/output_blocks + label_emb)"
 
-    # 9. SD 1.5 (and classic SD UNet without label_emb)
+    # 11. SD 1.5 (and classic SD UNet without label_emb)
     elif (
         "sd15" in cfg_low
         or "sd1" in cfg_low
@@ -513,6 +625,7 @@ def detect_model_architecture(model_or_module: Any, override: str = "Auto") -> M
         is_video=(arch_id in (ARCH_WAN, ARCH_MINIMAX_H3)),
         has_adaln_table=has_adaln_table,
         text_pathway_names=_discover_text_pathway_names(dm, arch_id),
+        extra=_collect_extra_block_metadata(dm, arch_id),
     )
 
 
@@ -532,6 +645,14 @@ def detect_architecture_from_keys(keys: Iterable[str]) -> ModelArchInfo:
         arch_id, conf, reason = ARCH_MINIMAX_H3, 0.95, "keys contain adaln_t_table/minimax"
     elif "txtfusion" in joined or "txtmlp" in joined:
         arch_id, conf, reason = ARCH_KREA2, 0.98, "keys contain txtfusion/txtmlp"
+    elif (
+        "shared_block_modulation" in joined
+        or "final_linear_video" in joined
+        or "video_head_modulation" in joined
+        or "moss_image" in joined
+        or ("text_embedder.proj" in joined and "layers." in joined)
+    ):
+        arch_id, conf, reason = ARCH_MOSS_IMAGE, 0.98, "keys contain MOSS-Image shared_block_modulation/text_embedder.proj"
     elif "cap_embedder" in joined or "context_refiner" in joined or "noise_refiner" in joined:
         arch_id, conf, reason = ARCH_Z_IMAGE, 0.97, "keys contain cap_embedder/context_refiner"
     elif (
@@ -545,11 +666,54 @@ def detect_architecture_from_keys(keys: Iterable[str]) -> ModelArchInfo:
         arch_id, conf, reason = ARCH_QWEN_IMAGE, 0.95, "keys contain Qwen Image txt_norm/time_text_embed + transformer_blocks"
     elif "text_embedding" in joined or "patch_embedding" in joined:
         arch_id, conf, reason = ARCH_WAN, 0.95, "keys contain text_embedding/patch_embedding"
-    elif "double_blocks" in joined or "single_blocks" in joined:
-        if "vector_in" in joined or "txt_in.bias" in joined or "guidance_in" in joined:
-            arch_id, conf, reason = ARCH_FLUX1_DEV, 0.93, "keys contain Flux.1 double/single_blocks + vector_in/guidance_in"
+    elif (
+        "content_mode_blocks" in joined
+        or "txt_mode_blocks" in joined
+        or "early_stream_modulations" in joined
+        or "single_stream_modulations" in joined
+        or "late_content_mode_blocks" in joined
+        or "flux3" in joined
+    ):
+        arch_id, conf, reason = ARCH_FLUX3, 0.98, "keys contain Flux.3 content_mode_blocks/txt_mode_blocks/stream_modulations"
+    elif (
+        "double_blocks" in joined
+        or "single_blocks" in joined
+        or "single_transformer_blocks" in joined
+        or "double_stream_modulation" in joined
+        or "single_stream_modulation" in joined
+    ):
+        max_dbl = -1
+        max_sgl = -1
+        for k in key_list:
+            m_d = re.search(r"(?:double_blocks|transformer_blocks)[\._](\d+)", k, re.IGNORECASE)
+            if m_d:
+                max_dbl = max(max_dbl, int(m_d.group(1)))
+            m_s = re.search(r"(?:single_blocks|single_transformer_blocks)[\._](\d+)", k, re.IGNORECASE)
+            if m_s:
+                max_sgl = max(max_sgl, int(m_s.group(1)))
+
+        has_flux2_mod = ("double_stream_modulation" in joined or "single_stream_modulation" in joined)
+        has_flux1_sig = (
+            "vector_in" in joined
+            or "txt_in.bias" in joined
+            or "img_mod." in joined
+            or "txt_mod." in joined
+            or ".modulation." in joined
+        )
+
+        if has_flux2_mod:
+            if max_sgl >= 24:
+                arch_id, conf, reason = ARCH_FLUX2, 0.96, f"keys contain Flux.2 global modulation + single_blocks up to {max_sgl}"
+            else:
+                arch_id, conf, reason = ARCH_FLUX2_KLEIN, 0.94, f"keys contain Flux.2 global modulation + Klein block range (sgl<={max_sgl})"
+        elif max_sgl >= 38:
+            arch_id, conf, reason = ARCH_FLUX2, 0.96, f"keys contain single_blocks up to {max_sgl} (Flux.2 48-single layout)"
+        elif has_flux1_sig or max_dbl >= 8:
+            arch_id, conf, reason = ARCH_FLUX1_DEV, 0.94, f"keys contain Flux.1 signature (dbl<={max_dbl}, vector_in/img_mod/modulation)"
+        elif max_sgl >= 24:
+            arch_id, conf, reason = ARCH_FLUX2, 0.88, f"keys contain single_blocks up to {max_sgl} without Flux.1 markers -> Flux.2"
         else:
-            arch_id, conf, reason = ARCH_FLUX2_KLEIN, 0.88, "keys contain Flux double/single_blocks without vector_in"
+            arch_id, conf, reason = ARCH_FLUX2_KLEIN, 0.88, f"keys contain Flux double/single_blocks in Klein range (dbl<={max_dbl}, sgl<={max_sgl})"
     elif "input_blocks" in joined or "output_blocks" in joined or "down_blocks" in joined:
         if "label_emb" in joined or "add_embedding" in joined or "transformer_blocks.9" in joined:
             arch_id, conf, reason = ARCH_SDXL, 0.95, "keys contain UNet blocks + SDXL label_emb/add_embedding"
@@ -558,6 +722,8 @@ def detect_architecture_from_keys(keys: Iterable[str]) -> ModelArchInfo:
     else:
         max_blk = -1
         for k in key_list:
+            if re.search(r"(?:text_embedder|noise_refiner|context_refiner|token_refiner)[\._]", k, re.IGNORECASE):
+                continue
             m = re.search(r"(?:blocks|layers|transformer_blocks)[\._](\d+)", k)
             if m:
                 max_blk = max(max_blk, int(m.group(1)))
@@ -567,6 +733,8 @@ def detect_architecture_from_keys(keys: Iterable[str]) -> ModelArchInfo:
             arch_id, conf, reason = ARCH_Z_IMAGE, 0.55, "30 layers heuristic (0..29)"
         elif max_blk == 31 and "transformer_blocks" in joined:
             arch_id, conf, reason = ARCH_QWEN_IMAGE_21, 0.65, "32 transformer_blocks heuristic (0..31)"
+        elif max_blk == 41 and "layers" in joined:
+            arch_id, conf, reason = ARCH_MOSS_IMAGE, 0.65, "42 layers heuristic (0..41, MOSS-Image)"
         elif max_blk == 59 and "transformer_blocks" in joined:
             arch_id, conf, reason = ARCH_QWEN_IMAGE, 0.65, "60 transformer_blocks heuristic (0..59)"
         elif max_blk == 49:
